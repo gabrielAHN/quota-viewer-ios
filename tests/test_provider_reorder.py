@@ -64,6 +64,7 @@ final class Harness: NSObject {
 
 NSApplication.shared.setActivationPolicy(.prohibited)
 let h = Harness()
+CATransaction.flush()   // the new window takes its place now: until then macOS 26 hands posted events back shifted
 var failures: [String] = []
 func check(_ ok: Bool, _ what: String) { if !ok { failures.append("\\(what): drops \\(h.drops) clicks \\(h.clicks) rows \\(h.topDown)") } }
 let rows: [(String, CGFloat)] = [("a", 50), ("b", 50), ("c", 50), ("hidden", 22)]
