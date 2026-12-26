@@ -147,6 +147,10 @@ On a Hermes **gateway host**, install the plugin with `./install.sh` (then
   Local reads `claude` / `codex` / `opencode` sessions on this Mac. Resize / switch
   pets from the source header; **Kotaro** ships with the app and the rest of the
   art comes from the [petdex](https://petdex.dev) catalog.
+- **Kotaro's tricks** — every few seconds he does something else: he bats, chases,
+  catches and head-bounces the points of your running sessions, pees on a hydrant,
+  rolls over, or naps when nothing runs. He stops for a session that waits for you,
+  and macOS's Reduce Motion turns the tricks off.
 - **Both sources at once** — no fallback; a disconnected source's providers still
   list as **Disconnected**.
 

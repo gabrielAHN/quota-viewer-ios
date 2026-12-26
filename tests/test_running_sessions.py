@@ -1,4 +1,4 @@
-"""Running sessions in the app itself: which dots glow, the pet's points, Kotaro, and the order of the dots."""
+"""Running sessions in the app itself: which dots glow, the pet's points, Kotaro and his tricks, and the order of the dots."""
 import json
 import os
 from pathlib import Path
@@ -33,6 +33,50 @@ extension ActivityPetsView {
         guard let first = solid.first, let last = solid.last else { return [] }
         return [margin - CGFloat(first) / scale, CGFloat(last + 1) / scale - margin - Self.tileWidth]
     }
+
+    var doing: String? { plays.values.first.flatMap { play in play.tick.map { _ in tricks["kotaro"]!.tricks[play.trick].name } } }
+
+    // The tricks the pet begins in so many ticks.
+    func watch(_ tile: PetTile, _ ticks: Int) -> [String] {
+        tiles = [tile]
+        return (0..<ticks).compactMap { _ in step(tile); return plays.values.first?.tick == 0 ? doing : nil }
+    }
+
+    // Whether it's still at a game one tick after this happens in the middle of it.
+    func keepsPlaying(_ tile: PetTile, after: PetTile) -> Bool {
+        tiles = [tile]
+        plays[player(tile)] = Play(tick: 10, trick: 0, point: 0, hex: tile.sessions[0].hex)
+        step(after)
+        return doing != nil
+    }
+
+    // The games that draw outside the tile (the faint end of a glow is fine), or don't leave every point where they found it.
+    func untidy(_ tile: PetTile) -> [String] {
+        tiles = [tile]
+        let margin = 10, scale = 2, wide = (Int(Self.tileWidth) + 2 * margin) * scale, high = (Int(Self.tileHeight) + 2 * margin) * scale
+        let marks = Self.points(tile.sessions).map { $0.mark }
+        return tricks["kotaro"]!.tricks.enumerated().filter { index, trick in
+            guard trick.ball != nil else { return false }
+            let last = trick.frames.count - 1
+            if trick.point(at: 0).away > 0 || (0..<Self.maxPoints).contains(where: { trick.point(at: last - $0 * (trick.train ?? 0)).away > 0 }) { return true }
+            return (0...last).contains { tick in
+                phase = tick
+                plays[player(tile)] = Play(tick: tick, trick: index, point: marks.count - 1, hex: marks.last!.hex)
+                let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high, bitsPerSample: 8, samplesPerPixel: 4,
+                                              hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: wide * 4, bitsPerPixel: 32)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                NSGraphicsContext.current!.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                drawPet(tile, rect: NSRect(x: margin, y: margin, width: Int(Self.tileWidth), height: Int(Self.tileHeight)))
+                NSGraphicsContext.restoreGraphicsState()
+                let edge = margin * scale, data = bitmap.bitmapData!
+                return (0..<high).contains { y in
+                    let inside = y >= edge && y < high - edge
+                    return (0..<wide).contains { x in !(inside && x >= edge && x < wide - edge) && data[(y * wide + x) * 4 + 3] > 25 }
+                }
+            }
+        }.map { $1.name }
+    }
 }
 
 extension AppDelegate {
@@ -49,6 +93,30 @@ extension AppDelegate {
             func distance(_ provider: String) -> CGFloat { zip(dot, rgb(providerBrandColor(provider))).map { abs($0 - $1) }.reduce(0, +) }
             return providers.min { distance($0) < distance($1) } ?? ""
         }
+    }
+
+    func tricks(_ tile: PetTile) -> [String: Any] {
+        ActivityPetsView.reducesMotion = { UserDefaults.standard.bool(forKey: "still") }
+        if UserDefaults.standard.bool(forKey: "live") {       // left to its own timer
+            let view = ActivityPetsView(frame: .zero), deadline = Date().addingTimeInterval(10)
+            view.tiles = [tile]
+            while view.doing == nil, Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
+            return ["live": view.doing != nil]
+        }
+        var shown: [String: Any] = ["seen": ActivityPetsView(frame: .zero).watch(tile, 5000)]
+        guard tile.instance.status == "working" else { return shown }
+        func changed(_ instance: ProviderActivityInstance, _ sessions: [SessionMark]) -> PetTile {
+            PetTile(instance: instance, pet: tile.pet, sessions: sessions, sourceKey: tile.sourceKey)
+        }
+        let more = tile.sessions + [SessionMark(hex: "#000000", busy: true)]
+        shown["plays on"] = ["another starts": changed(tile.instance, more),
+                             "one waits for you": changed(Self.waitingSourceInstance(name: "", title: ""), more),
+                             "the gateway goes": changed(Self.needsLoginPlaceholder(gateway: "", title: ""), []),
+                             "its session ends": changed(tile.instance, Array(more.suffix(1))),
+                             "all end": changed(Self.idleSourceInstance(name: ""), [])]
+            .filter { ActivityPetsView(frame: .zero).keepsPlaying(tile, after: $0.value) }.map(\.key)
+        shown["untidy"] = ActivityPetsView(frame: .zero).untidy(tile)
+        return shown
     }
 
     func report(_ rows: [QuotaProvider]) -> [String: Any] {
@@ -72,6 +140,7 @@ extension AppDelegate {
                 "points": (tile?.sessions ?? []).map { [$0.hex, state($0)] },
                 "drawn": ActivityPetsView.points(tile?.sessions ?? []).map { [$0.mark.hex, state($0.mark), $0.count] as [Any] },
                 "overflow": tile.map { ActivityPetsView(frame: .zero).overflow($0) } ?? [],
+                "tricks": UserDefaults.standard.bool(forKey: "tricks") ? tricks(tile!) : [:],
                 "inks": Dictionary(uniqueKeysWithValues: ["openrouter", "opencode", "anthropic", "openai-codex", "copilot", "antigravity", "other"].map { slug in
                     (slug, [rgb(providerBrandColor(slug)), rgb(ActivityPetsView.ink(on: providerBrandColor(slug)))])
                 }),
@@ -247,6 +316,61 @@ class RunningSessionsTests(unittest.TestCase):
         self.assertEqual((shown["order"], shown["dots"]), (dragged, dragged))
         # Relaunched, with a provider the drag never saw.
         self.assertEqual(self.app([row("claude-home"), *rows], [])["order"], [*dragged, "claude-home"])
+
+    GAMES = {"bat", "keep-up", "chase", "circles", "pounce", "catch"}
+    ALONE = {"pee", "scratch", "yawn", "stretch", "tail", "roll-over"}
+
+    def tricks(self, sessions, **settings):
+        return self.app([row("openrouter"), row("claude-work"), row("openai-codex")], sessions, tricks="YES", **settings)["tricks"]
+
+    def test_kotaro_does_every_trick_before_any_comes_again(self):
+        for sessions, tricks in (([session("claude-work")], self.GAMES | self.ALONE),     # plays with the point of the session
+                                 ([], self.ALONE | {"nap"})):                              # nothing to play with, time to sleep
+            with self.subTest(sessions=len(sessions)):
+                seen = self.tricks(sessions)["seen"]
+                self.assertEqual(set(seen), tricks)
+                for start in range(0, len(seen) - len(tricks) + 1, len(tricks)):
+                    self.assertEqual(set(seen[start:start + len(tricks)]), tricks)
+
+    def test_kotaro_stops_for_a_session_that_waits_for_you(self):
+        self.assertEqual(self.tricks([session("claude-work"), session("openrouter", needs_input=True)]), {"seen": []})
+        # In the middle of a game, only one more session starting leaves him to it.
+        self.assertEqual(self.tricks([session("claude-work")])["plays on"], ["another starts"])
+
+    def test_kotaro_does_no_tricks_with_reduce_motion_on(self):
+        self.assertEqual(self.tricks([session("claude-work")], still="YES")["seen"], [])
+
+    def test_kotaro_starts_within_seconds_on_his_own(self):
+        self.assertTrue(self.tricks([session("claude-work")], live="YES")["live"])
+
+    def test_the_points_kotaro_plays_with_stay_in_the_tile_and_go_back_to_their_places(self):
+        for name, sessions in {
+                "one": [session("claude-work")],
+                "four": [session("openrouter")] + [session("claude-work")] * 3,
+                "two digits": [session("openrouter")] * 12 + [session("claude-work")] * 12 + [session("openai-codex")] * 12}.items():
+            with self.subTest(name):
+                self.assertEqual(self.tricks(sessions)["untidy"], [])
+
+    def test_tricks_that_do_not_fit_their_sheet_are_left_out(self):
+        mine = self.home / ".hermes/pets/kotaro"
+        shutil.copytree(ROOT / "pets/kotaro", mine)
+        good = {"name": "good", "frames": [0, 1]}
+        bad = [{"name": "no frames", "frames": []}, {"name": "past the end", "frames": [0, 100000]}, {"name": "before it", "frames": [-1]},
+               {"name": "no point", "frames": [0, 1], "ball": [[48, 116]]}, {"name": "half a point", "frames": [0], "ball": [[48]]}]
+        for tricks, seen in (({"frame": [96, 104], "tricks": [*bad, good]}, {"good"}), ({"frame": [0, 0], "tricks": [good]}, set()), ("nonsense", set())):
+            with self.subTest(tricks):
+                (mine / "tricks.json").write_text(json.dumps(tricks))
+                self.assertEqual(set(self.tricks([])["seen"]), seen)
+
+    def test_a_copy_of_kotaro_without_tricks_does_the_apps(self):
+        mine = self.home / ".hermes/pets/kotaro"
+        shutil.copytree(ROOT / "pets/kotaro", mine, ignore=shutil.ignore_patterns("tricks.*"))
+        self.assertEqual(set(self.tricks([])["seen"]), self.ALONE | {"nap"})
+        # One that looks different would turn into the app's Kotaro for every trick.
+        sheet = mine / "spritesheet.webp"
+        sheet.write_bytes(sheet.read_bytes() + b"\0")
+        shown = self.app([], [], tricks="YES")
+        self.assertEqual((shown["tricks"]["seen"], shown["pets"]), ([], [["kotaro", "Kotaro", 8 * 192, 9 * 208]]))
 
     def test_kotaro_comes_with_the_app(self):
         # A sheet is 8 frames across and 9 animations down, 192 x 208 each.
