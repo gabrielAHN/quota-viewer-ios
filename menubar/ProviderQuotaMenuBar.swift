@@ -606,7 +606,7 @@ struct PetTricks {
         let name: String
         let frames: [Int]
         let ball: [[Int]]?   // a game: the middle of the point in each frame, and a 1 while it's behind the pet
-        let train: Int?      // every running session's point goes that way, so many frames after the one before it
+        let train: Int?      // the points of up to maxPoints sessions go that way, each so many frames after the one before it
         let idle: Bool?      // only while nothing runs
 
         // Where the point of a game is, and how far it has left its place in the row (0…1).
@@ -641,6 +641,7 @@ struct PetTricks {
             let way = trick.ball ?? trick.frames.map { _ in [0, 0] }
             return !trick.frames.isEmpty && trick.frames.allSatisfy((0..<count).contains)
                 && way.count == trick.frames.count && way.allSatisfy { $0.count > 1 }
+                && (0...trick.frames.count).contains(trick.train ?? 0)
         }
     }
 
@@ -828,6 +829,7 @@ final class ActivityPetsView: NSView {
     var tiles: [PetTile] = [] {
         didSet {
             loadArt()
+            plays = plays.filter { play in tiles.contains { player($0) == play.key } }    // a pet that comes back starts afresh
             rebuildToolTips()
             needsDisplay = true
         }
@@ -1145,11 +1147,11 @@ final class ActivityPetsView: NSView {
     private func player(_ tile: PetTile) -> String { "\(tile.sourceKey)/\(tile.pet?.id ?? "")" }
 
     // The points in a game: the one the pet picked, or another of that colour once it's gone, and in a train
-    // the other running ones after it.
+    // the running ones after it, as many as make it home before the trick is over.
     private func inPlay(_ play: Play, train: Bool, _ marks: [SessionMark]) -> [Int] {
         let running = marks.indices.filter { marks[$0].busy }, same = running.filter { marks[$0].hex == play.hex }
         guard let first = same.contains(play.point) ? play.point : same.first else { return [] }
-        return train ? running.filter { $0 >= first } + running.filter { $0 < first } : [first]
+        return train ? Array((running.filter { $0 >= first } + running.filter { $0 < first }).prefix(Self.maxPoints)) : [first]
     }
 
     // One tick of what a pet with tricks is up to. It keeps to its sheet for a while, then does a trick: each one
