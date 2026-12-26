@@ -165,7 +165,8 @@ class DesktopAuthTests(unittest.TestCase):
         self.assertEqual(activity["sessions"][0]["providers"], ["openai-codex"])
         self.assertTrue(activity["status_busy"])
         self.assertEqual([r[1] for r in self.requests], [
-            "/api/plugins/provider-quota/activity", "/api/sessions?order=recent", "/api/sessions",
+            "/api/plugins/provider-quota/activity", "/api/profiles/sessions?order=recent&limit=30",
+            "/api/sessions?order=recent", "/api/sessions",
         ])
         self.assertEqual(self.token_file.read_bytes(), before)
 
@@ -258,6 +259,174 @@ class DesktopAuthTests(unittest.TestCase):
         result = self.run_reader("--activity")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([s["providers"] for s in json.loads(result.stdout)["sessions"]], [["anthropic"]])
+
+    CHAT = "local-" + "3f" * 32
+
+    def row(self, sid, **fields):
+        """A gateway session row mid-turn; the gateway empties the activity label when a turn ends."""
+        now = time.time()
+        return {"id": sid, "profile": "coder", "source": "gui", "model": "claude-opus-5-6[1m]",
+                "billing_provider": "claude-work", "is_active": True, "ended_at": None, "last_active": now - 5,
+                "last_activity_at": now - 5, "last_activity_description": "receiving stream response", **fields}
+
+    def activity(self, rows, plugin=(), background=(), **more):
+        def respond(handler):
+            if handler.path == "/api/profiles/sessions?order=recent&limit=30":
+                return 200, {"sessions": rows}
+            if handler.path == "/api/plugins/provider-quota/activity":
+                return 200, {"sessions": [{"is_active": True, "model": "", "provider": "", **s} for s in plugin],
+                             "background": list(background), **more}
+            return 404, {}
+        self.on_get = respond
+        result = self.run_reader("--activity")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_activity_names_the_gateway_provider_of_every_profiles_sessions(self):
+        activity = self.activity(
+            [self.row(self.CHAT), self.row("20260101_000000_abc123", billing_provider="claude-home"),
+             self.row("router", profile="helper", model="deepseek/deepseek-v4", billing_provider="openrouter")],
+            plugin=[{"session_id": self.CHAT, "surface": "agent"}])
+        self.assertEqual([(s["provider"], s["providers"]) for s in activity["sessions"]], [
+            ("claude-work", ["anthropic"]), ("claude-home", ["anthropic"]), ("openrouter", ["openrouter"])])
+
+    def test_activity_uses_the_provider_in_use_not_the_first_one_billed(self):
+        activity = self.activity(
+            [self.row(self.CHAT, billing_provider="claude-home"),
+             self.row("bot", profile="helper", billing_provider="claude-work")],
+            # The webchat surface of an older plugin guesses the provider from the bot's name.
+            plugin=[{"session_id": self.CHAT, "surface": "agent", "provider": "claude-work"},
+                    {"session_id": "bot", "surface": "webchat", "provider": "openrouter"}])
+        self.assertEqual([s["provider"] for s in activity["sessions"]], ["claude-work", "claude-work"])
+
+    def test_activity_a_chat_its_subagent_keeps_busy_shows_the_provider_it_last_used(self):
+        row = self.row(self.CHAT, billing_provider="claude-home", last_activity_description="delegate_task: subagent running")
+        for stored in ({}, {"provider": "claude-home"}):
+            with self.subTest(stored):
+                activity = self.activity([{**row, **stored}], last_provider={self.CHAT: "claude-work"})
+                self.assertEqual([s["provider"] for s in activity["sessions"]], ["claude-work"])
+        for unknown in ({}, None, [], {self.CHAT: "unknown"}, {self.CHAT: None}):
+            with self.subTest(unknown):
+                self.assertEqual([s["provider"] for s in self.activity([row], last_provider=unknown)["sessions"]], ["claude-home"])
+
+    def test_activity_starting_turn_has_a_vendor_before_its_provider_is_known(self):
+        activity = self.activity([self.row(self.CHAT, billing_provider=None,
+                                           last_activity_description="starting new turn")])
+        self.assertEqual([(s["provider"], s["providers"]) for s in activity["sessions"]], [("", ["anthropic"])])
+
+    def test_activity_clears_a_finished_turn_while_its_chat_stays_open(self):
+        finished = self.row(self.CHAT, last_activity_description="")
+        lease = {"session_id": self.CHAT, "surface": "desktop", "started_at": time.time()}      # reopened since
+        activity = self.activity([finished], plugin=[lease])
+        self.assertEqual((activity["sessions"], activity["status_busy"]), ([], False))
+
+    def test_activity_shows_a_reply_sent_before_the_label_is_saved_again(self):
+        # The gateway saves the label at most once a minute, so a quick reply still reads "".
+        now = time.time()
+        row = self.row(self.CHAT, last_activity_description="", last_activity_at=now - 40)
+        turn = {"session_id": self.CHAT, "surface": "agent", "provider": "claude-home"}
+        activity = self.activity([row], plugin=[{**turn, "started_at": now - 20}])
+        self.assertEqual([s["provider"] for s in activity["sessions"]], ["claude-home"])
+        self.assertTrue(activity["status_busy"])
+        # Saved after the turn began, and empty: that turn is over, whatever the log missed.
+        self.assertEqual(self.activity([row], plugin=[{**turn, "started_at": now - 50}])["sessions"], [])
+        bot = self.activity([row], plugin=[{"session_id": self.CHAT, "surface": "webchat", "started_at": None}])
+        self.assertEqual(len(bot["sessions"]), 1)
+
+    def test_activity_drops_a_turn_that_left_no_trace_of_its_end(self):
+        # Refused, or stopped while it waited to retry: the log has no end for it.
+        now = time.time()
+        turn = {"session_id": self.CHAT, "surface": "agent", "provider": "claude-work", "started_at": now - 600}
+        # After a compaction that moved it to a new id, a chat's label is its first id's: empty, however long it runs.
+        for name, row in (("a quick reply", {"last_activity_at": now - 610}),
+                          ("a compacted chat", {"last_activity_at": now - 9000, "_lineage_ids": ["root", self.CHAT]})):
+            for seen, running in ((45, 1), (90, 1), (150, 0)):
+                with self.subTest(name, seen=seen):
+                    listed = self.row(self.CHAT, last_activity_description="", last_active=now - seen, **row)
+                    self.assertEqual(len(self.activity([listed], plugin=[turn])["sessions"]), running)
+
+    def test_activity_shows_background_work_on_a_provider_no_session_shows(self):
+        chat, review = {"session_id": self.CHAT, "surface": "agent", "provider": "claude-work"}, {
+            "session_id": self.CHAT, "started_at": time.time() - 9, "model": "claude-haiku-5-5", "provider": "claude-home"}
+        child = {"session_id": "child", "started_at": 1.0, "model": "claude-opus-5-6[1m]", "provider": "claude-work"}
+        beside = self.activity([self.row(self.CHAT)], plugin=[chat], background=[review, child, dict(child, session_id="c2")])
+        self.assertEqual([s["provider"] for s in beside["sessions"]], ["claude-work", "claude-home"])
+        idle = self.row(self.CHAT, last_activity_description="")
+        alone = self.activity([idle], background=[child, dict(child, session_id="c2")])
+        self.assertEqual([s["provider"] for s in alone["sessions"]], ["claude-work"])
+        self.assertTrue(alone["status_busy"])
+
+    def test_activity_folds_listed_subagents_into_their_provider(self):
+        child = self.row("child", source="subagent", last_activity_description="tool running: terminal")
+        self.assertEqual(len(self.activity([self.row(self.CHAT), child])["sessions"]), 1)
+        done = self.row("done", source="subagent", billing_provider="openrouter", last_activity_description="")
+        alone = self.activity([child, dict(child, id="c2"), done])
+        self.assertEqual([(s["provider"], s["needs_permission"]) for s in alone["sessions"]], [("claude-work", False)])
+
+    def test_activity_does_not_take_a_placeholder_for_a_provider(self):
+        for placeholder in ("unknown", "moa"):
+            activity = self.activity([self.row(self.CHAT, model="z-ai/glm-5", billing_provider="openrouter")],
+                                     plugin=[{"session_id": self.CHAT, "surface": "agent", "provider": placeholder}])
+            self.assertEqual([s["provider"] for s in activity["sessions"]], ["openrouter"])
+        activity = self.activity([self.row(self.CHAT, billing_provider="unknown")])
+        self.assertEqual([(s["provider"], s["providers"]) for s in activity["sessions"]], [("", ["anthropic"])])
+
+    def test_activity_counts_a_compacted_chat_once(self):
+        moved = self.row("tip", _lineage_ids=["root", self.CHAT, "tip"])
+        left_open = [{"session_id": i, "surface": "agent", "provider": "claude-work"} for i in ("root", self.CHAT)]
+        self.assertEqual(len(self.activity([moved], plugin=left_open)["sessions"]), 1)
+        self.assertEqual(len(self.activity([], plugin=left_open)["sessions"]), 2)
+
+    def test_activity_survives_malformed_answers(self):
+        for junk in (["x"], "oops", {"a": 1}, [None, 3], 7):
+            with self.subTest(junk):
+                self.on_get = lambda handler: (200, {"sessions": junk, "background": junk})
+                result = self.run_reader("--activity")
+                self.assertEqual((result.returncode, json.loads(result.stdout)["sessions"]), (0, []), result.stderr)
+
+    def attention(self, label, **seen):
+        """(needs_input, needs_permission, busy) of a session with this label, as the plugin has `seen` it."""
+        row = self.row(self.CHAT, last_activity_at=time.time() - 40, last_activity_description=label)
+        activity = self.activity([row], plugin=[{"session_id": self.CHAT, "surface": "agent", **seen}] if seen else [])
+        session, = activity["sessions"]
+        return session["needs_input"], session["needs_permission"], activity["status_busy"]
+
+    def test_activity_a_tool_at_work_is_running_however_long_it_takes(self):
+        for label in ("executing tool: terminal", "tool running: terminal", "sequential tool running (90s): execute_code"):
+            with self.subTest(label):
+                self.assertEqual(self.attention(label), (False, False, True))
+
+    def test_activity_a_tool_held_for_approval_is_waiting_for_you(self):
+        self.assertEqual(self.attention("tool running: terminal", needs_permission=True), (False, True, False))
+
+    def test_activity_a_tool_that_asks_you_is_waiting_until_the_session_moves_on(self):
+        for label in ("executing tool: clarify", "tool running: clarify", "sequential tool running (90s): clarify"):
+            with self.subTest(label):
+                self.assertEqual(self.attention(label), (True, False, False))
+                self.assertEqual(self.attention(label, last_log_at=time.time() - 40), (True, False, False))
+                self.assertEqual(self.attention(label, last_log_at=time.time() - 10), (False, False, True))
+
+    def test_activity_a_label_that_waits_for_you_says_what_for(self):
+        for label in ("waiting for user clarify response (20s elapsed)", "waiting for a one-time code (20s elapsed)"):
+            self.assertEqual(self.attention(label), (True, False, False), label)
+        self.assertEqual(self.attention("waiting for user approval (20s elapsed)"), (False, True, False))
+
+    def test_activity_drops_a_turn_that_died_with_its_gateway(self):
+        # Nothing clears its label, closes its turn in the log, or answers the prompt it was held for.
+        # One that runs is saved every minute or so, even in a long tool call.
+        now = time.time()
+        for label, held in (("tool running: terminal", False), ("waiting for user approval (30s elapsed)", True)):
+            turn = {"session_id": self.CHAT, "surface": "agent", "started_at": now - 800, "needs_permission": held}
+            for quiet, running in ((70, 1), (400, 0)):
+                with self.subTest(label, quiet=quiet):
+                    row = self.row(self.CHAT, is_active=quiet < 300, last_active=now - quiet,
+                                   last_activity_at=now - quiet, last_activity_description=label)
+                    self.assertEqual(len(self.activity([row], plugin=[turn])["sessions"]), running)
+
+    def test_activity_only_reads_the_connected_gateway(self):
+        (self.support / "backend-ownership.json").write_text(json.dumps({"backends": [{"url": self.url + "/device"}]}))
+        self.activity([self.row(self.CHAT)])
+        self.assertEqual([r[1] for r in self.requests if r[1].startswith("/device")], [])
 
     def test_confirmed_unauthorized_has_distinct_auth_exit_code(self):
         self.on_get = lambda handler: (401, {})

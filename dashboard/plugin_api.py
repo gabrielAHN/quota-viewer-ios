@@ -565,15 +565,33 @@ def quotas(refresh: Annotated[bool, Query()] = False) -> dict[str, Any]:
 # internals (that gets a plugin auto-disabled), so it stays enabled. Each live
 # turn carries its model so the client colours it by provider (a "vendor/model"
 # slug is OpenRouter, claude-* is Claude, gpt-*/codex is Codex).
-_ACTIVITY_MAX_AGE = 900.0            # ignore log events older than this (s)
-_RE_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_ACTIVITY_MAX_AGE = 900.0            # a turn that logs nothing for this long (s) is dead
+_RE_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:,(\d{3}))?")
 _RE_TUI_START = re.compile(r"tui prompt accepted:.*agent_session_id=(\S+)")
 _RE_TUI_END = re.compile(r"tui turn (?:finished|failed|cancell?ed|aborted|error):.*agent_session_id=(\S+)")
-_RE_MODEL = re.compile(r"\[(\d{8}_\d{6}_[0-9a-fA-F]+)\].*?model=(\S+)\s+provider=(\S+)")
-# A turn (top-level OR a background/skill-review/subagent turn) opens with
-# "conversation turn: session=X" and closes with "Turn ended: ... session=X".
-_RE_TURN_START = re.compile(r"conversation turn: session=(\S+)")
-_RE_TURN_END = re.compile(r"Turn ended:.*?\bsession=(\S+)")
+# Agent lines carry their session: "<date> <time> INFO [<session>] <logger>: <message>".
+_RE_SESSION_LINE = re.compile(r"^\d{4}-\S+ \S+ [A-Z]+ \[([^\]\s]+)\] (.*)")
+# A turn opens with "conversation turn: session=X" and closes with "Turn ended: ...
+# session=X", or with the error that stopped it. Its opening line and every API call name
+# the model and provider in use. Only the agent's own message counts: the same words
+# quoted further in (a chat about these logs, a tool's output) are not an event.
+_RE_TURN_EVENT = re.compile(
+    r"(?:agent\.[\w.]+|run_agent): (?:\[[^\]\s]*\] )?(?:"
+    r"(?P<start>conversation turn: session=)|(?P<call>API call #\d+: )|(?P<end>Turn ended: )"
+    r"|(?P<failed>(?:API call failed|Invalid API response) after \d+ retries|Non-retryable client error: )"
+    r"|(?P<reviewed>Background review complete: ))")
+_RE_ROUTE = re.compile(r"\bmodel=(?P<model>\S+)\s+provider=(?P<provider>\S+)")
+_RE_FAILED_ROUTE = re.compile(r"\| provider=(?P<provider>\S+) model=(?P<model>\S+) msgs=")
+# A turn forked from a session (a background review, a side question) ends its lines with this.
+_RE_ORIGIN = re.compile(r" origin=(\w+)$")
+# "approval.gate: Approval prompt handed to gateway notifier (request_id=R, session=K, ...)",
+# then "Approval wait ended (..., request_id=R, session=K)" once it's answered or times out.
+# K is the session, or a chat's key that ends in it.
+_RE_APPROVAL = re.compile(
+    r"^\d{4}-\S+ \S+ [A-Z]+ (?:\[[^\]\s]+\] )?approval\.\w+: Approval (?P<event>prompt handed|wait ended) "
+    r".*\brequest_id=(?P<id>[^,\s)]+), session=(?P<key>[^,\s)]+)")
+# Logged in place of a provider's name: none is set, or the turn mixes several models.
+_UNNAMED = {"unknown", "none", "moa"}
 
 
 def _hermes_home() -> Path:
@@ -622,7 +640,7 @@ def _log_ts(line: str) -> float | None:
     try:
         # naive local time on THIS host; time.time() below is the same clock, so
         # the freshness delta is self-consistent regardless of the host's TZ.
-        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp() + int(m.group(2) or 0) / 1000
     except Exception:
         return None
 
@@ -647,39 +665,166 @@ def _active_tui_sessions(home: Path, now: float) -> dict[str, dict[str, Any]]:
     }
 
 
-def _active_agent_turns(home: Path, now: float) -> dict[str, dict[str, Any]]:
-    # A session is RUNNING while it's mid-turn: from "conversation turn: session=X"
-    # until the matching "Turn ended: ... session=X". This catches turns the tui +
-    # lease paths miss — background/skill-review turns that run AFTER a tui turn is
-    # marked finished, SUBAGENT turns (their model calls log under the parent
-    # session), and bot/cli turns that hold no desktop lease — and keeps a session
-    # lit through long reasoning/tool gaps between API calls (explicit start/end
-    # means a finished turn never lingers).
-    start: dict[str, float] = {}
-    end: dict[str, float] = {}
-    subagent: set[str] = set()
-    for line in _read_log(home, "agent.log").splitlines():
-        ts = _log_ts(line)
-        if ts is None or now - ts > _ACTIVITY_MAX_AGE:
+_FIRST_READ = 4 * 1024 * 1024        # reaches the start of a long turn in a busy log
+_FORGET_AFTER = 86400.0              # a session not heard from for a day is dropped (s)
+
+
+def _route(message: str, pattern: re.Pattern[str] = _RE_ROUTE) -> tuple[str, str] | None:
+    m = pattern.search(message)
+    return (m["model"], "" if m["provider"] in _UNNAMED else m["provider"]) if m else None
+
+
+class _SessionTurns:
+    """The turns one session has open: its own, and any forked from it. A fork logs under
+    the same session, after that turn or beside it and often on another provider, so it
+    must neither recolour the session's own turn nor end it.
+    """
+
+    def __init__(self) -> None:
+        self.seen = self.began = ""
+        self.running = self.subagent = False
+        self.route = ("", "")                                    # model, provider
+        self.forks: dict[str, tuple[str, tuple[str, str]]] = {}  # origin -> (began, route)
+        self.approvals: set[str] = set()                         # prompts nobody has answered yet
+
+    def log(self, kind: str, message: str, at: str) -> None:
+        origin = _RE_ORIGIN.search(message)
+        if kind == "start":
+            fields = message.partition(" msg=")[0]               # what follows is the chat's text
+            route = _route(fields) or ("", "")
+            if origin:
+                self.forks[origin.group(1)] = (at, route)
+            else:
+                self.running, self.began, self.route = True, at, route
+                self.subagent = "platform=subagent" in fields
+                self.approvals.clear()
+        elif kind == "call":
+            route = _route(message)
+            if route is None:
+                return
+            fork = self._fork_on(route)
+            if not self.forks or (self.running and (fork is None or route == self.route)):
+                if not self.running:                             # it began before the first read
+                    self.running, self.began = True, at
+                self.route = route
+            else:
+                fork = fork or next(reversed(self.forks))
+                self.forks[fork] = (self.forks[fork][0], route)
+        elif kind == "end":
+            if origin:
+                self.forks.pop(origin.group(1), None)
+            else:
+                self.running = False
+        elif kind == "reviewed":                                 # logged even when the review failed
+            self.forks.pop("background_review", None)
+        elif kind == "failed":
+            # An error may name no route, or one a fork fell back to. If it could be a fork's
+            # it's taken for one: a turn wrongly kept is dropped once its session goes quiet,
+            # but one wrongly ended would go dark while it runs.
+            route = _route(message, _RE_FAILED_ROUTE)
+            fork = self._fork_on(route)
+            if self.forks and (fork or not self.running or route != self.route):
+                del self.forks[fork or next(reversed(self.forks))]
+            else:
+                self.running = False
+
+    def _fork_on(self, route: tuple[str, str] | None) -> str | None:
+        return next((origin for origin, (_, used) in self.forks.items() if used == route), None)
+
+    def current(self) -> dict[str, Any]:
+        """What the session shows (its own turn first) and what else runs `beside` it."""
+        turns = ([(self.began, self.route)] if self.running else []) + list(self.forks.values())
+        began, (model, provider) = turns[0] if turns else (self.began, self.route)
+        return {"running": bool(turns), "started_at": began, "seen": self.seen, "subagent": self.subagent,
+                "model": model, "provider": provider, "beside": turns[1:],
+                "needs_permission": self.running and bool(self.approvals)}
+
+
+class _AgentLog:
+    """Follows one agent.log across polls: which sessions are mid-turn, and on which
+    model and provider.
+
+    This catches turns the tui + lease paths miss — background / skill-review turns that
+    run AFTER a tui turn is marked finished, and bot/cli turns that hold no desktop
+    lease — and keeps a session lit through long reasoning/tool gaps between API calls.
+    Reading only what was appended keeps a turn known for as long as it runs: its opening
+    line soon scrolls out of any fixed-size tail.
+    """
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.inode = self.offset = 0
+        self.sessions: dict[str, _SessionTurns] = {}
+
+    def follow(self, path: Path) -> dict[str, dict[str, Any]]:
+        with self.lock:
+            stat = path.stat()
+            if not self.inode:
+                self.offset = max(0, stat.st_size - _FIRST_READ)
+            elif stat.st_ino != self.inode:
+                rotated = path.with_name(path.name + ".1")
+                if rotated.exists() and rotated.stat().st_ino == self.inode:
+                    self._read(rotated)          # what was logged just before the rotation
+                self.offset = 0
+            elif stat.st_size < self.offset:
+                self.offset = 0
+            self.inode = stat.st_ino
+            self._read(path)
+            oldest = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - _FORGET_AFTER))
+            self.sessions = {sid: session for sid, session in self.sessions.items() if session.seen > oldest}
+            return {sid: session.current() for sid, session in self.sessions.items()}
+
+    def _read(self, path: Path) -> None:
+        with path.open("rb") as fh:
+            fh.seek(self.offset)
+            chunk = fh.read()
+        complete = chunk.rfind(b"\n") + 1        # a half-written line waits for the next poll
+        self.offset += complete
+        for line in chunk[:complete].decode("utf-8", "replace").splitlines():
+            self._feed(line)
+
+    def _feed(self, line: str) -> None:
+        approval = _RE_APPROVAL.match(line)
+        if approval:
+            session = self.sessions.get(approval["key"].rpartition(":")[2])
+            if session:
+                session.seen = line[:23]
+                if approval["event"] == "prompt handed":
+                    session.approvals.add(approval["id"])
+                else:
+                    session.approvals.discard(approval["id"])
+            return
+        m = _RE_SESSION_LINE.match(line)
+        if not m:
+            return
+        sid, message = m.groups()
+        event = _RE_TURN_EVENT.match(message)
+        kind = event.lastgroup if event else ""
+        session = self.sessions.get(sid)
+        if session is None:
+            # An API call from a session we never saw open: its turn predates the first read.
+            if kind not in ("start", "call"):
+                return
+            session = self.sessions[sid] = _SessionTurns()
+        session.seen = line[:23]
+        if kind:
+            session.log(kind, message, line[:23])
+            if session.subagent and not session.running:
+                del self.sessions[sid]
+
+
+_agent_logs: dict[Path, _AgentLog] = {}
+
+
+def _agent_turns(home: Path) -> dict[str, dict[str, Any]]:
+    turns: dict[str, dict[str, Any]] = {}
+    for directory in _log_dirs(home):
+        path = directory / "agent.log"
+        try:
+            turns.update(_agent_logs.setdefault(path, _AgentLog()).follow(path))
+        except OSError:
             continue
-        m = _RE_TURN_START.search(line)
-        if m:
-            start[m.group(1)] = ts
-            # A delegated subagent runs under its OWN session id but is part of the
-            # PARENT session's work (`platform=subagent`). Don't surface it as a
-            # separate session — it's counted within the parent, which stays shown
-            # while it orchestrates the subagent.
-            if "platform=subagent" in line:
-                subagent.add(m.group(1))
-            continue
-        m = _RE_TURN_END.search(line)
-        if m:
-            end[m.group(1)] = ts
-    return {
-        sid: {"started_at": ts, "surface": "agent"}
-        for sid, ts in start.items()
-        if ts > end.get(sid, 0.0) and sid not in subagent
-    }
+    return turns
 
 
 def _registry_sessions(home: Path) -> dict[str, dict[str, Any]]:
@@ -695,6 +840,10 @@ def _registry_sessions(home: Path) -> dict[str, dict[str, Any]]:
         except Exception:
             continue
         for e in (data.get("entries") if isinstance(data, dict) else data) or []:
+            # A gateway holds its lease under the chat's key, not the session's id, and its
+            # turns are in the log.
+            if str(e.get("surface") or "").startswith("gateway:"):
+                continue
             meta = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
             # `session_id` here is the AGENT session id (what agent.log tags model
             # lines with); `metadata.live_session_id` is the UI session — use the
@@ -702,22 +851,6 @@ def _registry_sessions(home: Path) -> dict[str, dict[str, Any]]:
             sid = str(e.get("session_id") or meta.get("live_session_id") or "").strip()
             if sid:
                 out[sid] = {"started_at": e.get("started_at"), "surface": e.get("surface") or "desktop"}
-    return out
-
-
-def _models_for(home: Path, sids: set[str]) -> dict[str, list[tuple[str, str]]]:
-    # All DISTINCT (model, provider) pairs each session ran, in first-seen order —
-    # a session can use several models (mixture-of-agents, fallback, model switch).
-    if not sids:
-        return {}
-    out: dict[str, list[tuple[str, str]]] = {}
-    for line in _read_log(home, "agent.log").splitlines():
-        m = _RE_MODEL.search(line)
-        if m and m.group(1) in sids:
-            pair = (m.group(2), m.group(3))
-            lst = out.setdefault(m.group(1), [])
-            if pair not in lst:
-                lst.append(pair)
     return out
 
 
@@ -751,7 +884,8 @@ def _recent_session_ids(home: Path, sids: set[str], window: float, now: float) -
 # whose turns log to STDERR (discarded by the server), so they NEVER reach
 # agent.log or the registry — the log/lease paths above can't see them. Read the
 # webchat's own /api/running for its live bot sessions. Best-effort: a no-op if the
-# service isn't present. Provider follows the same bot→provider map the webchat uses.
+# service isn't present. A session names its own provider; the bot→provider map covers
+# a webchat that doesn't report one.
 _WEBCHAT_URL = "http://127.0.0.1:8090/api/running"
 _WEBCHAT_KEY_FILE = Path.home() / ".hermes" / "helper-chat" / ".key"
 _BOT_PROVIDER = {"helper": "openrouter", "carto": "anthropic", "default": "anthropic"}
@@ -770,10 +904,14 @@ def _webchat_bot_sessions() -> list[dict[str, Any]]:
             with urllib.request.urlopen(req, timeout=1.5) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
             for s in data.get("sessions") or []:
+                # It lists every surface's turns; all but its own bots' are in the log.
+                if "web" not in (s.get("workingReasons") or ["web"]):
+                    continue
                 sid = str(s.get("id") or "").strip()
                 if sid:
-                    prov = _BOT_PROVIDER.get(str(s.get("profile") or s.get("bot") or "default"), "anthropic")
-                    _webchat_seen[sid] = {"t": now, "provider": prov}
+                    prov = s.get("provider") or _BOT_PROVIDER.get(
+                        str(s.get("profile") or s.get("bot") or "default"), "anthropic")
+                    _webchat_seen[sid] = {"t": now, "provider": prov, "model": s.get("model") or ""}
     except Exception:
         pass
     # A short HOLD so a brief (fast GLM) turn stays visible a few seconds after it
@@ -787,9 +925,9 @@ def _webchat_bot_sessions() -> list[dict[str, Any]]:
             "session_id": sid,
             "surface": "webchat",
             "started_at": None,
-            "model": "",
-            "provider": info["provider"],   # bot→provider; the client colours by this
-            "models": [],
+            "model": info["model"],
+            "provider": info["provider"],
+            "models": [info["model"]] if info["model"] else [],
             "is_active": True,
         })
     return out
@@ -802,32 +940,51 @@ def activity() -> dict[str, Any]:
     # In-flight tui turns (latest gui.log event is a prompt-accepted, not a
     # turn-finished) are running by definition.
     tui = _active_tui_sessions(home, now)
-    # Sessions mid-turn per agent.log — catches background/skill-review and SUBAGENT
-    # turns (and bot/cli turns) that aren't tui turns and may hold no lease.
-    turns = _active_agent_turns(home, now)
+    # Sessions mid-turn per agent.log — catches background/skill-review turns (and
+    # bot/cli turns) that aren't tui turns and may hold no lease.
+    turns = _agent_turns(home)
     active: dict[str, dict[str, Any]] = dict(tui)
-    for sid, info in turns.items():
-        active.setdefault(sid, info)
-    # Desktop leases are candidates — but only "running" with RECENT log activity,
-    # so a stale lease the gateway never released is dropped (the phantom session).
+    # Work behind a session: a delegated subagent, or a review beside the session's own
+    # turn. It isn't a session of its own, but it outlives its parent's turn and may use
+    # another provider, so it's listed apart.
+    background: list[dict[str, Any]] = []
+    for sid, turn in turns.items():
+        if not turn["running"] or now - (_log_ts(turn["seen"]) or 0) > _ACTIVITY_MAX_AGE:
+            continue
+        behind = turn["beside"]
+        if turn["subagent"]:
+            behind = [(turn["started_at"], (turn["model"], turn["provider"])), *behind]
+        else:
+            active.setdefault(sid, {"started_at": _log_ts(turn["started_at"]), "surface": "agent"})
+        background += [{"session_id": sid, "started_at": _log_ts(began), "model": model, "provider": provider}
+                       for began, (model, provider) in behind]
+    # Desktop leases are candidates — but only "running" with RECENT log activity, and
+    # never once the log shows their turn ended: a lease outlives the turn that took it.
     leases = _registry_sessions(home)
-    lease_recent = _recent_session_ids(home, set(leases) - set(active), _LEASE_ACTIVE_WINDOW, now)
+    lease_recent = _recent_session_ids(home, set(leases) - set(active) - set(turns), _LEASE_ACTIVE_WINDOW, now)
     for sid, info in leases.items():
         if sid in active or sid in lease_recent:
             active.setdefault(sid, info)
-    models = _models_for(home, set(active))
+    # A chat can be busy without a turn of its own, with a subagent it left running. The
+    # session store only has the first provider such a chat was billed to, the log its last.
+    last_provider = {sid: turn["provider"] for sid, turn in turns.items()
+                     if turn["provider"] and not turn["subagent"] and sid not in active}
     out = []
     for sid, info in active.items():
-        pairs = models.get(sid, [])
-        model, provider = pairs[-1] if pairs else ("", "")   # primary = latest
+        turn = turns.get(sid, {})
+        model = turn.get("model", "")
         out.append({
             "session_id": sid,
             "surface": info.get("surface"),
             "started_at": info.get("started_at"),
-            "model": model,          # latest model (single-dot / back-compat)
-            "provider": provider,
-            "models": [m for m, _ in pairs],   # every distinct model this session ran
+            # The model and provider of the session's latest call: what it runs on NOW,
+            # after any fallback or switch.
+            "model": model,
+            "provider": turn.get("provider", ""),
+            "models": [model] if model else [],
             "is_active": True,
+            "needs_permission": turn.get("needs_permission", False),
+            "last_log_at": _log_ts(turn.get("seen", "")),
         })
     # Merge webchat bot sessions (ACP turns that never hit agent.log), deduped.
     seen = {o["session_id"] for o in out}
@@ -835,7 +992,7 @@ def activity() -> dict[str, Any]:
         if s["session_id"] not in seen:
             out.append(s)
             seen.add(s["session_id"])
-    return {"broker": socket.gethostname(), "sessions": out}
+    return {"broker": socket.gethostname(), "sessions": out, "background": background, "last_provider": last_provider}
 
 
 # --- Pets: expose the pets installed ON THIS GATEWAY so a remote client (e.g.
