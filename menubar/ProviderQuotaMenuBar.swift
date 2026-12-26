@@ -279,6 +279,10 @@ final class HoverRowView: NSView {
     var persistent = false {
         didSet { if persistent != oldValue { refresh(animated: true) } }
     }
+    // Picked up by a drag: solid, with a shadow, so it floats over the rows it passes.
+    var lifted = false {
+        didSet { if lifted != oldValue { refresh(animated: true) } }
+    }
     private let strokeLayer = CAShapeLayer()
     private var hoverArea: NSTrackingArea?
     private var hovering = false
@@ -350,22 +354,128 @@ final class HoverRowView: NSView {
         if drawsBorder && hovering {
             border = tint.withAlphaComponent(1.0).cgColor
             width = 1.5
-        } else if drawsBorder && persistent {
+        } else if lifted || (drawsBorder && persistent) {
             border = tint.withAlphaComponent(0.7).cgColor
             width = 1.5
         } else {
             border = NSColor.clear.cgColor
             width = 1
         }
+        var fill = NSColor.clear.cgColor
+        if lifted {
+            effectiveAppearance.performAsCurrentDrawingAppearance { fill = NSColor.windowBackgroundColor.cgColor }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(!animated)
         if animated { CATransaction.setAnimationDuration(0.16) }
+        strokeLayer.fillColor = fill
         strokeLayer.strokeColor = border
         strokeLayer.lineWidth = width
-        strokeLayer.shadowColor = tint.cgColor
-        strokeLayer.shadowOpacity = (drawsBorder && hovering && hoverGlow) ? 0.8 : 0
+        strokeLayer.shadowColor = lifted ? NSColor.black.cgColor : tint.cgColor
+        strokeLayer.shadowOpacity = lifted ? 0.35 : (drawsBorder && hovering && hoverGlow) ? 0.8 : 0
         strokeLayer.shadowRadius = 4
         CATransaction.commit()
+    }
+}
+
+// One source's provider rows as a single menu item. NSMenu clips a view to its own
+// item, so rows that pass each other in a drag have to be siblings in here. The first
+// `movable` rows (the shown providers) can be dragged; hidden ones stay tucked below.
+// Each row's identifier is its provider; `dropped` gets them all in their new order.
+final class ProviderListView: NSView {
+    // Rebuilding the menu mid-drag would pull the row out from under the mouse.
+    private(set) static var dragging = false
+    private var rows: [HoverRowView]
+    private let movable: Int
+    private let dropped: ([String]) -> Void
+
+    init(rows: [HoverRowView], movable: Int, dropped: @escaping ([String]) -> Void) {
+        self.rows = rows
+        self.movable = movable
+        self.dropped = dropped
+        super.init(frame: NSRect(x: 0, y: 0, width: 360, height: Self.height(rows)))
+        wantsLayer = true
+        rows.forEach(addSubview)
+        stack { $0.setFrameOrigin($1) }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private static func height(_ rows: some Sequence<HoverRowView>) -> CGFloat { rows.reduce(0) { $0 + $1.frame.height } }
+
+    // Rows from the top down; `place` puts each one at its origin.
+    private func stack(_ place: (HoverRowView, NSPoint) -> Void) {
+        var y = Self.height(rows)
+        for row in rows {
+            y -= row.frame.height
+            place(row, NSPoint(x: 0, y: y))
+        }
+    }
+
+    func movableRow(containing view: NSView) -> HoverRowView? {
+        guard movable > 1, !Self.dragging else { return nil }
+        return rows[..<movable].first { view.isDescendant(of: $0) }
+    }
+
+    // Carry `row` with the mouse until it's let go, its neighbours making room.
+    func drag(_ row: HoverRowView, from start: NSPoint) {
+        Self.dragging = true
+        row.lifted = true
+        addSubview(row, positioned: .above, relativeTo: nil)
+        let others = rows[..<movable].filter { $0 !== row }
+        let hidden = rows[movable...]
+        let top = Self.height(rows), lowest = Self.height(hidden)
+        let hold = start.y - row.frame.minY
+        while let event = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]), event.type == .leftMouseDragged {
+            NSCursor.closedHand.set()
+            row.setFrameOrigin(NSPoint(x: 0, y: min(max(event.locationInWindow.y - hold, lowest), top - row.frame.height)))
+            // It takes the slot it is nearest to, whatever the heights of the others.
+            var slot = 0, y = top
+            for (index, other) in others.enumerated() {
+                y -= other.frame.height
+                if row.frame.maxY < y + other.frame.height / 2 { slot = index + 1 }
+            }
+            let order = others[..<slot] + [row] + others[slot...] + hidden
+            guard rows != Array(order) else { continue }
+            rows = Array(order)
+            settle(except: row)
+        }
+        NSCursor.arrow.set()
+        row.lifted = false
+        settle()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleTime) { [rows, dropped] in
+            Self.dragging = false
+            dropped(rows.compactMap { $0.identifier?.rawValue })
+        }
+    }
+
+    private static let settleTime = 0.15
+
+    private func settle(except dragged: HoverRowView? = nil) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.settleTime
+            stack { if $0 !== dragged { $0.animator().setFrameOrigin($1) } }
+        }
+    }
+}
+
+// A provider row's click target: a click works the row, a drag moves it.
+final class ProviderRowButton: NSButton {
+    override func mouseDown(with event: NSEvent) {
+        // NSButton's own tracking swallows a drag, so follow the mouse here.
+        let start = event.locationInWindow
+        let list = sequence(first: self as NSView, next: \.superview).lazy.compactMap { $0 as? ProviderListView }.first
+        let row = list?.movableRow(containing: self)
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if next.type == .leftMouseUp {
+                if bounds.contains(convert(next.locationInWindow, from: nil)) { sendAction(action, to: target) }
+                return
+            }
+            if let list, let row, abs(next.locationInWindow.y - start.y) > 4 {
+                NSApp.postEvent(next, atStart: true)   // the row follows this move too: a flick has only one
+                return list.drag(row, from: start)
+            }
+        }
     }
 }
 
@@ -468,10 +578,18 @@ struct SessionMark: Equatable {
     var needsPermission: Bool = false
 }
 
+// A live session on the connected Hermes gateway.
+struct GatewaySession: Equatable {
+    enum State { case running, needsInput, needsPermission }
+    let provider: String   // the provider it runs on now; "" until the gateway knows
+    let vendor: String     // its model's vendor, which stands in until then
+    let state: State
+}
+
 struct PetTile: Equatable {
     let instance: ProviderActivityInstance
     let pet: PetInfo?
-    // How many running sessions this one pet stands in for (count badge when many).
+    // How many running sessions this one pet stands in for.
     var sessionCount: Int = 1
     // One mark per session — a graphic for every session, in its provider colour,
     // plus a check for any that just completed.
@@ -498,13 +616,18 @@ enum PetCatalog {
         return lower.hasPrefix("lulu") || lower.hasSuffix("cat")
     }
 
+    // The pets that come with the app (Kotaro).
+    static var bundledDir: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("pets")
+    }
+
     static func installed() -> [PetInfo] {
         let fm = FileManager.default
         var pets: [PetInfo] = []
         var seen = Set<String>()
-        // Local pets dir wins over the gateway cache (scanned first).
+        // Local pets dir wins over the app's own and the gateway cache (scanned first).
         let homePets = AppDelegate.location("hermes").url.appendingPathComponent("pets")
-        let bases = homePets.standardizedFileURL == petsDir.standardizedFileURL ? [petsDir, cacheDir] : [homePets, petsDir, cacheDir]
+        let bases = (homePets.standardizedFileURL == petsDir.standardizedFileURL ? [] : [homePets]) + [petsDir, bundledDir, cacheDir].compactMap { $0 }
         for base in bases {
             guard let entries = try? fm.contentsOfDirectory(
                 at: base, includingPropertiesForKeys: [.isDirectoryKey]
@@ -598,6 +721,7 @@ final class ActivityPetsView: NSView {
     static let tileWidth: CGFloat = 56
     static let tileHeight: CGFloat = 74   // extra room at the bottom for a session-dots row
     static let tileGap: CGFloat = 5
+    static let maxPoints = 4              // points that fit side by side under a pet
     private var phase = 0
     private var animationTimer: Timer?
     private var dragDistance: CGFloat = 0
@@ -920,6 +1044,34 @@ final class ActivityPetsView: NSView {
         thumbnail?.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
     }
 
+    // What the row under a pet shows: a point for each session while they fit side by
+    // side; more than that, a point for each provider colour with how many sessions it
+    // stands for. The ones waiting for you are kept apart, unless that makes too many
+    // points as well: then their badge goes on the colour's one point.
+    static func points(_ marks: [SessionMark]) -> [(mark: SessionMark, count: Int)] {
+        guard marks.count > maxPoints else { return marks.map { ($0, 1) } }
+        func gathered(_ together: (SessionMark, SessionMark) -> Bool) -> [(mark: SessionMark, count: Int)] {
+            var points: [(mark: SessionMark, count: Int)] = []
+            for mark in marks {
+                guard let index = points.firstIndex(where: { together($0.mark, mark) }) else {
+                    points.append((mark, 1))
+                    continue
+                }
+                let (shown, count) = points[index]
+                points[index] = (SessionMark(hex: mark.hex, busy: shown.busy || mark.busy, needsInput: shown.needsInput || mark.needsInput,
+                                             needsPermission: shown.needsPermission || mark.needsPermission), count + 1)
+            }
+            return points
+        }
+        let points = gathered(==)
+        return points.count > maxPoints ? gathered { $0.hex == $1.hex } : points
+    }
+
+    // The number on a point: white, or dark on a light colour (opencode's sky blue).
+    static func ink(on color: NSColor) -> NSColor {
+        (color.usingColorSpace(.genericGamma22Gray)?.whiteComponent ?? 0) > 0.63 ? NSColor(white: 0.08, alpha: 1) : .white
+    }
+
     private func drawPet(_ tile: PetTile, rect tileRect: NSRect) {
         let instance = tile.instance
         let sheet = tile.pet.flatMap { sheetCache[$0.id] }
@@ -941,47 +1093,40 @@ final class ActivityPetsView: NSView {
         halo.fill()
         drawNukey(instance, image: sheet, thumbnail: thumb, rowFrames: rowFrames, in: petRect)
 
-        // One mark per session, in a dedicated row ALONG THE BOTTOM (below the pet,
-        // on a dark backing pill so it stands out against the pet's own colour): a
-        // dot per session in its provider colour — bright while busy, dim while
-        // idle — or a green check for a session that just finished.
+        // The sessions, in a dedicated row ALONG THE BOTTOM (below the pet, on dark
+        // backing discs so they stand out against the pet's own colour), in the colour of
+        // the provider they run on — glowing while busy, plain while they wait for you.
         if !tile.sessions.isEmpty {
-            // Each session is a GROUP of small dots — one per model it's running (a
-            // session can use several: mixture-of-agents / fallback / switch) —
-            // packed tightly, with a wider gap BETWEEN sessions. So two models in
-            // one session read as a pair sitting together, distinct from a second
-            // session's dots. Total dots capped so the row fits under the pet.
-            let dotSize: CGFloat = 6
-            let innerGap: CGFloat = 1.5   // between models within a session
-            let padX: CGFloat = 2         // capsule padding — a tight circle around one dot
-            let capH: CGFloat = 10        // capsule height — hug the dots so the glow sits close
-            let cy = tileRect.minY + 10   // clear of the bottom edge so the (bigger) glow isn't clipped
-            var groups: [(colors: [NSColor], busy: Bool, needsInput: Bool, needsPermission: Bool)] = []
-            var total = 0
-            for mark in tile.sessions {
-                var pairs = mark.hex.split(separator: ",").compactMap { part -> NSColor? in
-                    NSColor(activityHex: String(part).lowercased())
-                }
-                if pairs.isEmpty { pairs = [.hermesBlue] }
-                if !groups.isEmpty && total + pairs.count > 7 { break }
-                groups.append((pairs, mark.busy, mark.needsInput, mark.needsPermission))
-                total += pairs.count
-                if total >= 7 { break }
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+            let points = Self.points(tile.sessions).map { mark, count -> (mark: SessionMark, number: NSAttributedString?, size: NSSize) in
+                guard count > 1 else { return (mark, nil, NSSize(width: 6, height: 6)) }
+                let number = NSAttributedString(string: "\(count)", attributes: [.font: font, .foregroundColor: Self.ink(on: NSColor(activityHex: mark.hex) ?? .hermesBlue)])
+                return (mark, number, NSSize(width: max(11, ceil(number.size().width) + 6), height: 11))
             }
-            func groupW(_ count: Int) -> CGFloat { CGFloat(count) * dotSize + CGFloat(max(0, count - 1)) * innerGap }
-            func capW(_ count: Int) -> CGFloat { groupW(count) + padX * 2 }
-            // Sessions sit as a tight cluster centred under the pet. The gap BETWEEN
-            // sessions ADAPTS to how many there are — a small gap for a couple,
-            // tighter when there are more — so the row always fits inside the pet's
-            // FIXED tile width (the pet never widens to fit the dots).
-            let capsTotal = groups.reduce(CGFloat(0)) { $0 + capW($1.colors.count) }
-            let sessionGap: CGFloat = {
-                guard groups.count > 1 else { return 0 }
-                let fit = (Self.tileWidth - 6 - capsTotal) / CGFloat(groups.count - 1)
-                return max(1, min(3, fit))
-            }()
-            let rowW = capsTotal + CGFloat(max(0, groups.count - 1)) * sessionGap
-            var cx0 = tileRect.midX - rowW / 2   // left edge of the first capsule
+            let disc: CGFloat = 2, gap: CGFloat = 3    // the disc hugs its point; the gap keeps the glows apart
+            let width = points.reduce(0) { $0 + $1.size.width + 2 * disc } + gap * CGFloat(points.count - 1)
+            // A badge on the last point reaches past its disc.
+            let badge: CGFloat = points.last.map { $0.mark.needsInput || $0.mark.needsPermission } == true ? 3.6 : 0
+            // Centred under the pet, clear of the bottom edge so the glow isn't clipped, and
+            // moved over or shrunk when it must be to fit the FIXED tile width — points never overlap.
+            let room = Self.tileWidth - 2, scale = min(1, room / (width + badge))
+            NSGraphicsContext.saveGraphicsState()
+            let place = NSAffineTransform()
+            place.translateX(by: tileRect.midX, yBy: tileRect.minY + 9.5)
+            place.scale(by: scale)
+            place.concat()
+            var x = min(-width / 2, room / scale / 2 - badge - width)
+            let rects = points.map { point -> NSRect in
+                defer { x += point.size.width + 2 * disc + gap }
+                return NSRect(x: x + disc, y: -point.size.height / 2, width: point.size.width, height: point.size.height)
+            }
+            func shape(_ rect: NSRect) -> NSBezierPath {
+                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
+            }
+            for (point, rect) in zip(points, rects) {
+                NSColor.black.withAlphaComponent(point.mark.busy ? 0.42 : 0.3).setFill()
+                shape(rect.insetBy(dx: -disc, dy: -disc)).fill()
+            }
             // Small orange "input" badge at a point's top-right (waiting for you) —
             // sits mostly OUTSIDE the point so its own colour still shows.
             // A "needs you" ICON at the point's TOP-RIGHT (no ring) — same amber chip
@@ -1021,53 +1166,39 @@ final class ActivityPetsView: NSView {
                 shackle.lineWidth = 0.6
                 shackle.stroke()
             }
-            for (gi, group) in groups.enumerated() {
-                let w = capW(group.colors.count)
-                // "Running" glows the WHOLE session capsule in sync and ENLARGES it on
-                // a ~1s beat, so a multi-model session's adjacent dots share ONE
-                // coherent glow. The capsule is a circle for a single model, a
-                // horizontal pill for several; the dots inside keep constant colours.
-                let g = group.busy ? CGFloat((sin(Double(phase) * .pi / 5 + Double(gi)) + 1) * 0.5) : 0
-                // Subtle dark backing pill groups a session's dots — no glow / no border
-                // on the pill itself; the GLOW is on each POINT (below), in the point's
-                // OWN provider colour, matching the menu-bar dots.
-                let cap = NSRect(x: cx0, y: cy - capH / 2, width: w, height: capH)
-                let capPath = NSBezierPath(roundedRect: cap, xRadius: cap.height / 2, yRadius: cap.height / 2)
-                NSColor.black.withAlphaComponent(group.busy ? 0.42 : 0.3).setFill()
-                capPath.fill()
-
-                // Each point glows in ITS OWN colour: a soft colour wash + a shadow-glow
-                // that pulses + enlarges on the beat — one glowing dot for a single model,
-                // two adjacent glowing dots (each its colour) for a multi-model session.
-                var dx = cx0 + padX
-                for color in group.colors {
-                    let dotRect = NSRect(x: dx, y: cy - dotSize / 2, width: dotSize, height: dotSize)
-                    if group.busy {
-                        color.withAlphaComponent(0.22).setFill()
-                        NSBezierPath(ovalIn: dotRect.insetBy(dx: -2.5 - g, dy: -2.5 - g)).fill()
-                        NSGraphicsContext.saveGraphicsState()
-                        let shadow = NSShadow()
-                        shadow.shadowColor = color.withAlphaComponent(0.95)
-                        shadow.shadowBlurRadius = 2.5 + 2.5 * g
-                        shadow.shadowOffset = .zero
-                        shadow.set()
-                        color.setFill()
-                        NSBezierPath(ovalIn: dotRect).fill()
-                        NSBezierPath(ovalIn: dotRect).fill()
-                        NSGraphicsContext.restoreGraphicsState()
-                    }
+            for (index, (point, rect)) in zip(points, rects).enumerated() {
+                let mark = point.mark
+                let color = NSColor(activityHex: mark.hex) ?? .hermesBlue
+                if mark.busy {
+                    // A running session glows in its colour, matching the menu-bar dots: a
+                    // soft wash + a shadow-glow that pulses and enlarges on a ~1s beat.
+                    let g = CGFloat((sin(Double(phase) * .pi / 5 + Double(index)) + 1) * 0.5)
+                    color.withAlphaComponent(0.22).setFill()
+                    shape(rect.insetBy(dx: -2.5 - g, dy: -2.5 - g)).fill()
+                    NSGraphicsContext.saveGraphicsState()
+                    let shadow = NSShadow()
+                    shadow.shadowColor = color.withAlphaComponent(0.95)
+                    shadow.shadowBlurRadius = 2.5 + 2.5 * g
+                    shadow.shadowOffset = .zero
+                    shadow.set()
                     color.setFill()
-                    NSBezierPath(ovalIn: dotRect).fill()
-                    let dot = NSBezierPath(ovalIn: dotRect)
-                    NSColor.white.withAlphaComponent(0.85).setStroke()
-                    dot.lineWidth = 0.75
-                    dot.stroke()
-                    if group.needsPermission { drawPermissionBadge(dotRect) }
-                    else if group.needsInput { drawInputBadge(dotRect) }
-                    dx += dotSize + innerGap
+                    shape(rect).fill()
+                    shape(rect).fill()
+                    NSGraphicsContext.restoreGraphicsState()
                 }
-                cx0 += w + sessionGap
+                color.setFill()
+                shape(rect).fill()
+                let outline = shape(rect)
+                NSColor.white.withAlphaComponent(0.85).setStroke()
+                outline.lineWidth = 0.75
+                outline.stroke()
+                if let number = point.number {
+                    number.draw(at: NSPoint(x: rect.midX - number.size().width / 2, y: rect.midY - font.capHeight / 2 + font.descender))
+                }
+                if mark.needsPermission { drawPermissionBadge(rect) }
+                else if mark.needsInput { drawInputBadge(rect) }
             }
+            NSGraphicsContext.restoreGraphicsState()
         }
 
         // Status badge, top-right (kept clear of the bottom dots row). ONLY the error
@@ -1096,25 +1227,6 @@ final class ActivityPetsView: NSView {
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
             check.stroke()
-        }
-
-        // The per-session dots show up to 8; beyond that, a count badge (top-left,
-        // provider colour) gives the true total.
-        if tile.sessionCount > 8 {
-            let color = NSColor(activityHex: instance.providerColor) ?? .hermesBlue
-            let d: CGFloat = 16
-            let rect = NSRect(x: tileRect.minX + 1, y: tileRect.maxY - d - 1, width: d, height: d)
-            let badge = NSBezierPath(ovalIn: rect)
-            color.setFill(); badge.fill()
-            NSColor.white.withAlphaComponent(0.9).setStroke(); badge.lineWidth = 1; badge.stroke()
-            let text = tile.sessionCount > 9 ? "9+" : "\(tile.sessionCount)"
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: tile.sessionCount > 9 ? 8 : 9.5, weight: .bold),
-                .foregroundColor: NSColor.white
-            ]
-            let string = NSAttributedString(string: text, attributes: attributes)
-            let size = string.size()
-            string.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
         }
     }
 
@@ -1272,7 +1384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // "Disconnected" rows if that source is down).
     private struct SourceQuota {
         let kind: GatewayKind
-        let providers: [QuotaProvider]
+        var providers: [QuotaProvider]
         let connected: Bool
         let generatedAt: String?
         var failureState: SourceFailurePolicy.State = .healthy
@@ -1331,20 +1443,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
     private let activityPanel = ActivityPetsPanel()
     private var activityTimer: Timer?
-    // Cached Hermes gateway activity (polled from /api/status), driving the Hermes
-    // pet's working state — works for a remote gateway where sessions run server-side.
-    private var hermesBusy = false
-    private var hermesActiveAgents = 0
-    // Provider colour (hex) per ACTIVE Hermes session, so its dots match the real
-    // provider (e.g. OpenRouter purple) instead of a generic gateway colour.
-    private var hermesSessionHexes: [String] = []
-    // Provider colour (hex) per Hermes session the gateway flagged as WAITING FOR
-    // YOUR INPUT — drawn as a waiting dot with an input badge, and it makes the pet
-    // wave for attention.
-    private var hermesWaitingHexes: [String] = []
-    // Provider colour (hex) per Hermes session the gateway flagged as awaiting a
-    // PERMISSION / approval prompt — a lock badge on the point (and the pet waves).
-    private var hermesPermissionHexes: [String] = []
+    // The connected gateway's live sessions, polled on their own timer: they light the
+    // Hermes pet and the glow of the provider dots.
+    private var hermesSessions: [GatewaySession] = []
     // Last local session scan, cached so an eye toggle can rebuild the pet
     // synchronously (immediately) without waiting for the next 1s scan.
     private var lastLocalSessions: [LocalSession] = []
@@ -1533,30 +1634,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // expands independently.
     private func providerKey(_ kind: GatewayKind, _ slug: String) -> String { "\(kind.rawValue):\(slug)" }
 
-    // Collapsed provider row: brief summary + a provider-coloured bar (overall
-    // remaining). Click toggles the expanded per-window detail. `connected` is the
-    // provider's SOURCE state (so a provider from a down source reads red even if
-    // the other source is up).
-    // Colours of the sessions running RIGHT NOW for a source (the same feed that
-    // lights the pet). Used to glow an "effective" (actively-running) provider in
-    // the menu, matching the pet.
-    private func activeSessionColors(_ kind: GatewayKind) -> Set<String> {
-        var colors = Set<String>()
-        if kind == .hermes {
-            for hex in hermesSessionHexes {
-                for c in hex.split(separator: ",") { colors.insert(String(c).lowercased()) }
-            }
-        } else {
-            for s in lastLocalSessions where s.busy { colors.insert(s.hex.lowercased()) }
-        }
-        return colors
-    }
-
+    // Whether a provider is running a session RIGHT NOW (the same feed that lights the
+    // pet), which glows its menu-bar dot. A gateway session glows the one provider it's
+    // on — never a second account that merely shares its colour.
     private func providerActive(_ kind: GatewayKind, _ slug: String) -> Bool {
-        activeSessionColors(kind).contains(Self.providerHex(slug).lowercased())
+        guard kind == .hermes else {
+            return lastLocalSessions.contains { $0.busy && $0.hex == Self.providerHex(slug) }
+        }
+        let rows = sources.first { $0.kind == kind }?.providers ?? []
+        return hermesSessions.contains {
+            $0.state == .running && Self.linkedProviders($0, in: rows).map(\.provider) == [slug]
+        }
     }
 
-    private func providerView(_ provider: QuotaProvider, kind: GatewayKind, connected: Bool) -> NSView {
+    // Collapsed provider row: brief summary + a provider-coloured bar (overall
+    // remaining). Click toggles the expanded per-window detail; with `movable`, a drag
+    // moves the provider. `connected` is the provider's SOURCE state (so a provider
+    // from a down source reads red even if the other source is up).
+    private func providerView(_ provider: QuotaProvider, kind: GatewayKind, connected: Bool, movable: Bool = false) -> HoverRowView {
         let key = providerKey(kind, provider.provider)
 
         // Hidden via the eye → a minimal row that sits UNDER the shown providers
@@ -1567,6 +1662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // short so a stack of hidden providers takes little room.
         if !providerShownInMenuBar(kind, provider.provider) {
             let row = hoverRow(NSRect(x: 0, y: 0, width: 360, height: 22), tint: providerBrandColor(provider))
+            row.identifier = NSUserInterfaceItemIdentifier(provider.provider)
             // Eye on the LEFT (matching the shown rows), then the colour dot + name.
             let eyeIcon = NSImageView(frame: NSRect(x: 27, y: 3, width: 16, height: 16))
             eyeIcon.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "Hidden — click the row to show")
@@ -1602,6 +1698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // line (26px vs 50px).
         let rowH: CGFloat = expanded ? 26 : 50
         let view = hoverRow(NSRect(x: 0, y: 0, width: 360, height: rowH), tint: providerBrandColor(provider), persistent: false)
+        view.identifier = NSUserInterfaceItemIdentifier(provider.provider)
         view.drawsBorder = false
         // One chevron that ROTATES between collapsed (▶) and expanded (▼) so the
         // icon change is a smooth spin, not a symbol swap. Layer-anchored at its
@@ -1628,8 +1725,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Colour the chevron on hover; restore on exit (stays coloured if expanded).
         let brand = providerBrandColor(provider)
         let idle = menuTertiaryColor()
-        view.hoverHandler = { [weak chevron] hovering in
+        let grip = NSImageView(frame: NSRect(x: 342, y: 19, width: 11, height: 12))
+        grip.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Drag to move")
+        grip.imageScaling = .scaleProportionallyDown
+        grip.contentTintColor = idle
+        grip.isHidden = true
+        view.addSubview(grip)
+        view.hoverHandler = { [weak chevron, weak grip] hovering in
             chevron?.contentTintColor = (hovering || expanded) ? brand : idle
+            grip?.isHidden = !(hovering && movable)
         }
         view.addSubview(label(provider.label, frame: NSRect(x: 70, y: expanded ? 5 : 31, width: 130, height: 16), font: .systemFont(ofSize: 12, weight: .semibold), color: providerBrandColor(provider)))
         if let plan = displayPlan(provider) {
@@ -1681,7 +1785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             track.addSubview(fill)
             view.addSubview(track)
         }
-        let button = NSButton(frame: view.bounds)
+        let button = ProviderRowButton(frame: view.bounds)
         button.isBordered = false
         button.title = ""
         button.identifier = NSUserInterfaceItemIdentifier(key)
@@ -2119,6 +2223,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "antigravity":  return "Antigravity"
         default:             return slug.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
         }
+    }
+
+    // The gateway's provider rows a session belongs to: the provider it runs on. When
+    // only its vendor is known it could be on any of that vendor's accounts. Empty when
+    // the connected gateway doesn't list its provider: another account of the same vendor
+    // isn't it, unless the gateway has just the one row for all of them.
+    static func linkedProviders(_ session: GatewaySession, in rows: [QuotaProvider]) -> [QuotaProvider] {
+        let slug = normalizedProvider(session.provider)
+        let own = rows.filter { normalizedProvider($0.provider) == slug }
+        guard own.isEmpty else { return own }
+        let vendor = providerFamily(slug.isEmpty ? session.vendor : slug)
+        let accounts = rows.filter { providerFamily($0.provider) == vendor }
+        let vendorOnly = accounts.map { normalizedProvider($0.provider) } == [vendor]
+        return slug.isEmpty || slug == vendor || vendorOnly ? accounts : []
     }
 
     private func providerBrandColor(_ provider: QuotaProvider) -> NSColor {
@@ -3083,6 +3201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func rebuildMenu() {
+        guard !ProviderListView.dragging else { return }   // the drop rebuilds
         // No separators / divider lines — the sections are seamless.
         menu.removeAllItems()
         addView(titleView())
@@ -3114,15 +3233,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // them as short rows (name + eye + colour point only — see
                     // providerView), so hiding a provider tucks it below instead of
                     // leaving a gap in place.
-                    let ordered = source.providers.filter { providerShownInMenuBar(source.kind, $0.provider) }
-                        + source.providers.filter { !providerShownInMenuBar(source.kind, $0.provider) }
-                    for provider in ordered {
+                    let shown = source.providers.filter { providerShownInMenuBar(source.kind, $0.provider) }
+                    let hidden = source.providers.filter { !providerShownInMenuBar(source.kind, $0.provider) }
+                    var list: [HoverRowView] = []
+                    for provider in shown + hidden {
                         let isExpanded = providerShownInMenuBar(source.kind, provider.provider)
                             && expandedProviders.contains(providerKey(source.kind, provider.provider))
                         // Collapsed / hidden providers are one self-contained bordered
                         // row each.
                         if !isExpanded {
-                            addView(providerView(provider, kind: source.kind, connected: source.connected))
+                            list.append(providerView(provider, kind: source.kind, connected: source.connected, movable: shown.count > 1))
                             continue
                         }
                         // EXPANDED: render the provider header + its window/detail rows
@@ -3131,11 +3251,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         // items left gaps that read as the border "wrapping"; one
                         // container is a single clean rounded outline.
                         let tint = providerBrandColor(provider)
-                        let header = providerView(provider, kind: source.kind, connected: source.connected)
-                        if let h = header as? HoverRowView {
-                            h.persistent = false      // the container draws the border, not the header
-                            h.respondsToHover = false
-                        }
+                        let header = providerView(provider, kind: source.kind, connected: source.connected, movable: shown.count > 1)
+                        header.persistent = false      // the container draws the border, not the header
+                        header.respondsToHover = false
                         var rows: [NSView] = [header]
                         if provider.windows.isEmpty {
                             rows.append(messageView(provider.message ?? provider.status.replacingOccurrences(of: "_", with: " "), color: .hermesOrange))
@@ -3199,8 +3317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             slide.timingFunction = timing
                             container.layer?.add(slide, forKey: "slide")
                         }
-                        addView(container)
+                        container.identifier = NSUserInterfaceItemIdentifier(provider.provider)
+                        list.append(container)
                     }
+                    addView(ProviderListView(rows: list, movable: shown.count) { [weak self] order in
+                        self?.reorderProviders(source.kind, order)
+                    })
                 } else {
                     // Disconnected source: don't list individual providers or any
                     // quota — just prompt to sign in (the header already shows it's
@@ -3298,7 +3420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .success(let payload):
             policy.succeeded(at: now)
             sourcePolicies[kind] = policy
-            let providers = applyLastGood(payload.providers, kind: kind)
+            let providers = Self.ordered(applyLastGood(payload.providers, kind: kind), by: providerOrder(kind))
             for provider in providers {
                 if let family = provider.family, !family.isEmpty {
                     Self.providerFamilies[Self.normalizedProvider(provider.provider)] = Self.normalizedProvider(family)
@@ -3322,6 +3444,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return SourceQuota(kind: kind, providers: disconnectedProviders(for: kind), connected: false, generatedAt: nil, failureState: policy.state)
         }
+    }
+
+    // The order the user dragged a source's providers into: its rows and its dots.
+    private func providerOrder(_ kind: GatewayKind) -> [String] {
+        UserDefaults.standard.stringArray(forKey: "providerOrder.\(kind.rawValue)") ?? []
+    }
+
+    // Providers the order doesn't name yet follow the ones it does, as they came.
+    static func ordered(_ providers: [QuotaProvider], by order: [String]) -> [QuotaProvider] {
+        order.compactMap { slug in providers.first { $0.provider == slug } }
+            + providers.filter { !order.contains($0.provider) }
+    }
+
+    private func reorderProviders(_ kind: GatewayKind, _ order: [String]) {
+        if let index = sources.firstIndex(where: { $0.kind == kind }) {
+            UserDefaults.standard.set(order, forKey: "providerOrder.\(kind.rawValue)")
+            sources[index].providers = Self.ordered(sources[index].providers, by: order)
+            updateStatusItem()
+        }
+        rebuildMenu()
     }
 
     private func expireStaleSource(_ kind: GatewayKind) {
@@ -3656,11 +3798,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Redraw the menu-bar dots only when the set of actively-running providers
     // changes, so their session glow stays live (~1s) without a needless redraw
     // every tick.
-    private var lastActiveSignature = ""
+    private var lastActiveProviders: [String] = []
     private func refreshStatusDotsIfActiveChanged() {
-        let sig = activeSessionColors(.hermes).union(activeSessionColors(.local)).sorted().joined(separator: ",")
-        if sig != lastActiveSignature {
-            lastActiveSignature = sig
+        let active = sources.flatMap { source in
+            source.providers.filter { providerActive(source.kind, $0.provider) }
+                .map { providerKey(source.kind, $0.provider) }
+        }
+        if active != lastActiveProviders {
+            lastActiveProviders = active
             updateStatusItem()
         }
     }
@@ -3689,54 +3834,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             // Providers the user hid via the eye toggle, and providers that are OUT
-            // OF QUOTA or disconnected, must not light a running dot. A hidden
-            // provider still shows an ATTENTION dot (so you never miss a prompt); an
-            // out-of-quota / disconnected provider shows NOTHING — an exhausted or
-            // offline provider has no live session worth a point.
-            let sourceProviders = sources.first { $0.kind == kind }?.providers ?? []
-            let hiddenColors = Set(sourceProviders
-                .filter { !providerShownInMenuBar(kind, $0.provider) }
-                .map { Self.providerHex($0.provider).lowercased() })
-            let exhaustedColors = Set(sourceProviders
-                .filter { providerRingColor($0, connected: connected) != nil }
-                .map { Self.providerHex($0.provider).lowercased() })
-            func visibleMark(_ hex: String, needsInput: Bool = false, needsPermission: Bool = false) -> SessionMark? {
-                let attention = needsInput || needsPermission
-                let busy = !attention   // waiting sessions aren't generating
-                // A session that NEEDS YOU (input/permission) ALWAYS shows — even for a
-                // hidden or out-of-quota provider — so you never miss a prompt; it's a
-                // live session awaiting you, not idle work. Only RUNNING dots are
-                // filtered: drop a colour that's out of quota / disconnected (no real
-                // work) or hidden via the eye.
-                guard !attention else {
-                    return SessionMark(hex: hex, busy: busy, needsInput: needsInput, needsPermission: needsPermission)
-                }
-                let kept = hex.split(separator: ",").map(String.init)
-                    .filter { !exhaustedColors.contains($0.lowercased()) && !hiddenColors.contains($0.lowercased()) }
-                return kept.isEmpty ? nil : SessionMark(hex: kept.joined(separator: ","), busy: busy, needsInput: needsInput, needsPermission: needsPermission)
+            // OF QUOTA, must not light a running dot — an exhausted provider has no
+            // live session worth a point.
+            let rows = sources.first { $0.kind == kind }?.providers ?? []
+            func lights(_ provider: QuotaProvider) -> Bool {
+                providerShownInMenuBar(kind, provider.provider) && !providerIsExhausted(provider)
             }
 
             var marks: [SessionMark]
             let title: String
             let working: Bool
             if kind == .hermes {
-                // Running sessions light a busy dot; sessions the gateway flagged as
-                // waiting get a dim dot with an attention badge — an input badge or a
-                // permission (lock) badge (see drawPet).
-                let running = hermesSessionHexes.compactMap { visibleMark($0) }
-                let waiting = hermesWaitingHexes.compactMap { visibleMark($0, needsInput: true) }
-                let permission = hermesPermissionHexes.compactMap { visibleMark($0, needsPermission: true) }
-                marks = running + waiting + permission
-                title = running.isEmpty ? "" : "\(running.count) agent\(running.count == 1 ? "" : "s") running"
-                working = hermesBusy || !running.isEmpty
+                // One point per session, in the colour of the provider it runs on.
+                // Running sessions light a busy dot; sessions waiting for you get a dim
+                // dot with an attention badge — an input badge or a permission (lock)
+                // badge (see drawPet) — and ALWAYS show, even for a hidden or
+                // out-of-quota provider, so you never miss a prompt.
+                marks = hermesSessions.compactMap { session in
+                    let linked = Self.linkedProviders(session, in: rows)
+                    guard let provider = linked.first(where: lights) ?? (session.state == .running ? nil : linked.first)
+                    else { return nil }
+                    return SessionMark(hex: Self.providerHex(provider.provider), busy: session.state == .running,
+                                       needsInput: session.state == .needsInput,
+                                       needsPermission: session.state == .needsPermission)
+                }
+                let running = marks.filter(\.busy).count
+                title = "\(running) agent\(running == 1 ? "" : "s") running"
+                working = running > 0
             } else {
                 // Local has no gateway to report a waiting-for-input state, so its
                 // sessions are running (busy) or nothing.
-                let busy = localSessions.filter { $0.busy }   // idle/open sessions show nothing
-                marks = busy.compactMap { visibleMark($0.hex) }
+                let unlit = Set(rows.filter { !lights($0) }.map { Self.providerHex($0.provider) })
+                marks = localSessions.filter { $0.busy && !unlit.contains($0.hex) }
+                    .map { SessionMark(hex: $0.hex, busy: true) }
                 title = "\(marks.count) session\(marks.count == 1 ? "" : "s")"
                 working = !marks.isEmpty
             }
+
+            // In the order the providers are listed, so each colour keeps its place in the
+            // row while sessions come and go.
+            let colours = rows.map { Self.providerHex($0.provider) }
+            func place(_ mark: SessionMark) -> (Int, String, Int) {
+                (colours.firstIndex(of: mark.hex) ?? colours.count, mark.hex, mark.busy ? 0 : mark.needsInput ? 1 : 2)
+            }
+            marks.sort { place($0) < place($1) }
 
             // A session waiting for you (input OR permission) makes the pet WAVE for
             // attention (the non-error "waiting" animation), taking priority over the
@@ -3746,10 +3887,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let recovered = recoveredProviderLabels(kind)
             let display: ProviderActivityInstance
             if needsAttention {
-                let n = marks.filter { $0.needsInput || $0.needsPermission }.count
-                let noun = needsPermission ? "permission" : "input"
+                let waiting = marks.filter { $0.needsInput || $0.needsPermission }
+                let n = waiting.count
+                let what = !needsPermission ? "your input" : waiting.allSatisfy(\.needsPermission) ? "your permission" : "you"
                 display = Self.waitingSourceInstance(name: sourceName(kind),
-                    title: "\(n) session\(n == 1 ? "" : "s") need\(n == 1 ? "s" : "") your \(noun)")
+                    title: "\(n) session\(n == 1 ? "" : "s") need\(n == 1 ? "s" : "") \(what)")
             } else if !recovered.isEmpty {
                 // A provider just reset — WAVE to celebrate that quota's back.
                 let names = recovered.joined(separator: ", ")
@@ -3765,119 +3907,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return tiles
     }
 
-    // Whether the Hermes gateway is working right now, plus one provider colour
-    // PER running session (so N concurrent sessions → N dots, even several of the
-    // same provider). We read /api/status for the aggregate flags and then scan
-    // every profile's recent sessions, emitting a colour for each that's live
-    // (`is_active`, or still-open and just touched), keyed off its
-    // `billing_provider` — so OpenRouter shows purple, Codex green, etc. Works for
-    // a REMOTE gateway, where sessions run server-side.
-    private static func fetchGatewayActivity() -> (busy: Bool, agents: Int, sessionHexes: [String], waitingHexes: [String], permissionHexes: [String]) {
+    // The connected gateway's live sessions. The helper decides what counts as live
+    // (see desktop-quotas.sh --activity); works for a REMOTE gateway, where sessions
+    // run server-side.
+    private static func fetchGatewaySessions() -> [GatewaySession] {
         let helper = helperPath("hermes-desktop-quotas")
-        guard FileManager.default.isExecutableFile(atPath: helper) else {
-            return (false, 0, [], [], [])
+        guard FileManager.default.isExecutableFile(atPath: helper),
+              let data = runHelper(helper, ["--activity"]),
+              let summary = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sessions = summary["sessions"] as? [[String: Any]] else { return [] }
+        return sessions.map { session in
+            GatewaySession(provider: session["provider"] as? String ?? "",
+                           vendor: (session["providers"] as? [String])?.first ?? "",
+                           state: session["needs_permission"] as? Bool == true ? .needsPermission
+                               : session["needs_input"] as? Bool == true ? .needsInput : .running)
         }
-        // One helper call resolves the gateway once and returns /api/status plus
-        // every profile's recent sessions (see desktop-quotas.sh --activity). We
-        // scan those sessions UNCONDITIONALLY, because bot turns run as `source:
-        // cli` sessions that never flip the aggregate active_agents/active_sessions
-        // counters — so a Codex-backed bot mid-reply looks idle in /api/status but
-        // is plainly running in its session's flags.
-        var agents = 0, statusBusy = false
-        var hexes: [String] = []
-        var waitingHexes: [String] = []
-        var permissionHexes: [String] = []
-        if let data = runHelper(helper, ["--activity"]),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            agents = (obj["agents"] as? Int) ?? 0
-            statusBusy = (obj["status_busy"] as? Bool) ?? false
-            let now = Date().timeIntervalSince1970
-            for session in (obj["sessions"] as? [[String: Any]]) ?? [] {
-                // The gateway can flag a session as WAITING FOR YOU — a PERMISSION /
-                // approval prompt (priority) or a plain INPUT prompt. Either gets an
-                // attention dot + badge regardless of is_active (it isn't generating),
-                // so route it out before the "is it running?" gate below.
-                if (session["needs_permission"] as? Bool) ?? false {
-                    permissionHexes.append(Self.sessionHexes(for: session))
-                    continue
-                }
-                if (session["needs_input"] as? Bool) ?? false {
-                    waitingHexes.append(Self.sessionHexes(for: session))
-                    continue
-                }
-                // A session lights a dot while it's genuinely RUNNING.
-                //
-                // CLOSED (ended_at set) → DONE: show only for a short grace so an
-                // ephemeral turn (OpenRouter/CLI close the session the instant it
-                // ends) still registers, then clear promptly.
-                //
-                // OPEN (ended_at null) → live ONLY while the gateway marks it
-                // is_active. Verified: is_active flips False the instant a turn
-                // COMPLETES or is STOPPED, so gating on it clears a finished/stopped
-                // session that stays open (ended_at null) — the "pet didn't update
-                // after stop/complete" bug (it used to linger the full freshness
-                // window). last_active is only a BACKSTOP that reaps a zombie
-                // (killed mid-turn: is_active stuck True, last_active frozen). We do
-                // NOT use a tight last_active window for open sessions — the gateway
-                // may not bump last_active during a long generation, so is_active
-                // carries liveness while last_active only bounds zombies. If a
-                // gateway omits is_active, fall back to plain freshness.
-                let endedRaw = session["ended_at"]
-                let endedAt: Double? = (endedRaw is NSNull) ? nil : endedRaw as? Double
-                if let endedAt {
-                    guard now - endedAt < hermesEndedGrace else { continue }
-                } else {
-                    let lastActive = session["last_active"] as? Double
-                    if let isActive = session["is_active"] as? Bool {
-                        guard isActive, let lastActive, now - lastActive < hermesZombieWindow else { continue }
-                    } else {
-                        guard let lastActive, now - lastActive < hermesSessionFreshWindow else { continue }
-                    }
-                }
-                // Colour by the SESSION's provider(s) — one (possibly multi-colour)
-                // dot per running session (see sessionHexes(for:)).
-                hexes.append(Self.sessionHexes(for: session))
-            }
-        }
-        let busy = statusBusy || !hexes.isEmpty
-        return (busy, agents, hexes, waitingHexes, permissionHexes)
-    }
-
-    // One (possibly multi-colour, comma-joined) hex string for a gateway session —
-    // a colour per DISTINCT model family it runs (mixture-of-agents), else its
-    // single resolved provider colour.
-    private static func sessionHexes(for session: [String: Any]) -> String {
-        let families = (session["providers"] as? [String])?.filter { !$0.isEmpty } ?? []
-        if !families.isEmpty {
-            var seen = Set<String>()
-            var hs: [String] = []
-            for f in families {
-                let h = sessionHex(billing: f, provider: nil, model: nil)
-                if seen.insert(h).inserted { hs.append(h) }
-            }
-            return hs.joined(separator: ",")
-        }
-        return sessionHex(billing: session["billing_provider"] as? String,
-                          provider: session["provider"] as? String,
-                          model: session["model"] as? String)
-    }
-
-    // Provider colour for one gateway session. The --activity helper pre-resolves
-    // the provider from the model family and sends it as `billing`; map it here.
-    // If a raw `model` is present instead, resolve it the same way: OpenRouter
-    // serves "vendor/model" slugs (contain "/"); Codex models are gpt-*/o#/codex;
-    // Claude models are claude-*. Fall back to billing, then provider, then grey.
-    static func sessionHex(billing: String?, provider: String?, model: String?) -> String {
-        if let m = model?.lowercased(), !m.isEmpty {
-            if m.contains("/") { return providerHex("openrouter") }
-            if m.hasPrefix("claude") { return providerHex("anthropic") }
-            if m.hasPrefix("gpt") || m.contains("codex") || m.hasPrefix("o1") || m.hasPrefix("o3") || m.hasPrefix("o4") {
-                return providerHex("openai-codex")
-            }
-        }
-        if let b = billing, !b.isEmpty { return providerHex(b) }
-        if let p = provider, !p.isEmpty { return providerHex(p) }
-        return providerHex("")   // neutral grey
     }
 
     // Poll the gateway for Hermes activity and cache it; refresh the pets when it
@@ -3885,16 +3929,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // in-flight guard keeps a slow round-trip (it makes several remote calls) from
     // piling up behind the 2s timer.
     private func pollHermesActivity() {
-        guard gatewayEnabled(.hermes), PetCatalog.petEnabled(forKey: "hermes") else {
-            if hermesBusy || hermesActiveAgents != 0 {
-                hermesBusy = false; hermesActiveAgents = 0; updateActivityPets()
-            }
+        // Runs with the pet off too: the provider dots glow from the same sessions.
+        guard gatewayEnabled(.hermes) else {
+            if !hermesSessions.isEmpty { hermesSessions = []; updateActivityPets() }
             return
         }
         guard !hermesPollInFlight else { return }
         hermesPollInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let (busy, agents, hexes, waiting, permission) = Self.fetchGatewayActivity()
+            var sessions = Self.fetchGatewaySessions()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.hermesPollInFlight = false
@@ -3904,56 +3947,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // reads as "never showed". HOLD the last-seen running dots for a
                 // short, bounded grace period after they disappear, so brief turns
                 // register while long-finished ones still clear automatically.
-                var effectiveHexes = hexes
-                var effectiveBusy = busy
-                if hexes.isEmpty,
-                   let until = self.hermesDotHoldUntil, Date() < until,
-                   !self.hermesHeldHexes.isEmpty {
-                    effectiveHexes = self.hermesHeldHexes
-                    effectiveBusy = true
-                }
-                if !hexes.isEmpty {
+                if sessions.contains(where: { $0.state == .running }) {
                     self.hermesDotHoldUntil = Date().addingTimeInterval(Self.hermesDotHoldSeconds)
-                    self.hermesHeldHexes = hexes
+                } else if let until = self.hermesDotHoldUntil, Date() < until {
+                    sessions += self.hermesSessions.filter { $0.state == .running }
                 }
-                let changed = self.hermesBusy != effectiveBusy || self.hermesActiveAgents != agents
-                    || self.hermesSessionHexes != effectiveHexes || self.hermesWaitingHexes != waiting
-                    || self.hermesPermissionHexes != permission
-                self.hermesBusy = effectiveBusy
-                self.hermesActiveAgents = agents
-                self.hermesSessionHexes = effectiveHexes
-                self.hermesWaitingHexes = waiting
-                self.hermesPermissionHexes = permission
-                if changed { self.updateActivityPets() }
+                if sessions != self.hermesSessions {
+                    self.hermesSessions = sessions
+                    self.updateActivityPets()
+                }
             }
         }
     }
 
     // Grace period that keeps the Hermes pet's last-seen session dots lit after a
-    // turn ends — smooths a single empty poll tick. Kept SMALL (the hermesEndedGrace
-    // window already keeps ephemeral turns visible); a big hold was the "pet keeps
-    // going after the turn ends" lag.
+    // turn ends — smooths a single empty poll tick. Kept SMALL; a big hold was the
+    // "pet keeps going after the turn ends" lag.
     private static let hermesDotHoldSeconds: TimeInterval = 2
-    // How stale an OPEN session's last write may be while still counting as
-    // running. A live turn heartbeats every <=30s, so 75s spans two missed beats;
-    // open-but-idle sessions age out of the dots within about a minute.
-    private static let hermesSessionFreshWindow: TimeInterval = 75
-    // How long a CLOSED session (ended_at set) still lights a dot after it ends —
-    // long enough that an ephemeral turn registers and survives a poll/round-trip,
-    // short enough that the pet stops promptly when a turn completes.
-    private static let hermesEndedGrace: TimeInterval = 6
-    // Backstop for an OPEN session that's still is_active but whose last_active has
-    // frozen. is_active is the gateway's authoritative liveness flag (True while a
-    // turn runs, False the instant it completes/stops), and the gateway does NOT
-    // bump last_active during a long Desktop generation — so we must TRUST
-    // is_active and NOT clear a still-active session on last_active age (doing so
-    // blinked live Desktop turns off after ~2min). This window only reaps a
-    // pathological zombie (is_active stuck True after a hard crash); kept large so a
-    // genuinely long turn is never dropped. The gateway also reaps stale is_active
-    // itself (~300s), so this rarely bites.
-    private static let hermesZombieWindow: TimeInterval = 900
     private var hermesDotHoldUntil: Date?
-    private var hermesHeldHexes: [String] = []
 
     private static func workingSourceInstance(name: String, title: String) -> ProviderActivityInstance {
         ProviderActivityInstance(
@@ -4725,7 +4736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusItem()
         rebuildMenu()
         // Reflect the change in the pet IMMEDIATELY — rebuild from the cached
-        // sessions (Hermes hexes + last local scan) with the new hidden filter, so
+        // sessions (gateway poll + last local scan) with the new hidden filter, so
         // a hidden provider's dots vanish on click, not on the next 1s poll.
         activityPanel.show(buildSourcePetTiles(localSessions: lastLocalSessions))
         if settingsWindow?.window?.isVisible == true {

@@ -46,6 +46,10 @@ bash "$service_home/bootstrap-pets.sh" || true
 
 xcrun swiftc -O -parse-as-library -framework AppKit "$service_home/menubar/ProviderQuotaMenuBar.swift" -o "$binary_target"
 install -m 644 "$service_home/menubar/Info.plist" "$app_target/Contents/Info.plist"
+# The pets that come with the app (Kotaro).
+rm -rf "$app_target/Contents/Resources/pets"
+mkdir -p "$app_target/Contents/Resources"
+cp -R "$service_home/pets" "$app_target/Contents/Resources/"
 codesign --force --sign - "$app_target" >/dev/null
 
 plutil -create xml1 "$plist_target"

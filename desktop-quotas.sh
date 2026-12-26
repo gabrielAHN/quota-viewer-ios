@@ -277,8 +277,7 @@ try:
 
         EXPIRED_MSG = "Hermes gateway returned HTTP %s."
 except _PrimaryUnavailable:
-    # --activity only: primary is signed out / unreachable. Leave fetch=None; the
-    # local-backend read below still lights the pet for local Desktop sessions.
+    # --activity only: the gateway is signed out / unreachable, so it has no sessions.
     fetch = None
 
 
@@ -302,215 +301,97 @@ def get_json(path):
         return None
 
 
-def _spawned_local_backend_get_json():
-    """A get_json bound to the LOCAL `hermes serve` backend the Desktop spawned, if
-    one is running — INDEPENDENT of which connection the Hermes source reads. A
-    Desktop chat runs on that local backend (source: desktop), so the Hermes pet has
-    to read it even when the source reads a REMOTE gateway whose /api/sessions never
-    lists this machine's desktop sessions. Returns None when no local backend is
-    running or its port can't be resolved; a client with only a remote gateway and
-    no local spawn simply gets None and nothing changes."""
-    local = _spawned_local_backend()
-    if local is None:
-        return None
-    base, headers = local
-
-    def _get(path):
-        status, body = http_get(base + path, headers)
-        if status != 200:
-            return None
-        try:
-            return json.loads(body)
-        except Exception:
-            return None
-    return _get
-
-
-# --- Activity mode: resolve the gateway ONCE, then fetch /api/status plus each
-# profile's recent sessions in the same process, and emit a compact summary the
-# menu-bar uses to light the Hermes pet. Bot turns run as `source: cli` sessions
-# that DON'T show up in the aggregate active_agents/active_sessions counters, so
-# we return the per-session flags (is_active / ended_at / last_active) and let the
-# app decide what's "running". Never fails: a signed-out gateway just yields an
-# empty summary so the pet quietly stays idle. ---
+# --- Activity mode: the connected gateway's live sessions — every profile's rows from
+# its session store, joined with the provider-quota plugin's /activity — as a compact
+# summary the menu-bar uses to light the Hermes pet and its provider dots. ONLY that
+# gateway is read, so a session always runs on one of the providers the Hermes source
+# lists. Never fails: a signed-out gateway just yields an empty summary so the pet
+# quietly stays idle. ---
 if ENDPOINT == "--activity":
+    import re
     import time
 
-    def _dot_provider(s):
-        # Colour the pet's dot by the MODEL FAMILY the user reasons about — Claude
-        # vs Codex vs OpenRouter — resolved from `model`, which is populated from
-        # the moment a session starts. We do NOT lead with `billing_provider`: it's
-        # only stamped by usage accounting AFTER the first response (null on early
-        # and failed turns → grey), and for a Claude model served through Copilot it
-        # reads "copilot-acp" → wrong colour. OpenRouter serves "vendor/model" slugs
-        # (qwen/…, deepseek/…, anthropic/…, openai/…), so ANY "/" means OpenRouter.
-        # Fall back to billing_provider / provider only when the family is unknown.
-        model = (s.get("model") or "").lower()
-        if model:
-            if "/" in model:
-                return "openrouter"
-            if model.startswith("claude"):
-                return "anthropic"
-            if model.startswith("gpt") or "codex" in model or model.startswith(("o1", "o3", "o4")):
-                return "openai-codex"
-        return s.get("billing_provider") or s.get("provider") or ""
+    def _get(path):
+        # A gateway that's down must not fail the scan (http_get exits hard on one).
+        try:
+            data = get_json(path)
+        except (SystemExit, Exception):
+            data = None
+        return data if isinstance(data, dict) else {}
 
-    def _soft(getter):
-        # A source that's down/signed-out must NOT kill the scan — we merge whatever
-        # sources ARE up. (http_get fail()s hard via sys.exit on a dead gateway.)
-        def g(path):
-            try:
-                return getter(path)
-            except SystemExit:
-                return None
-            except Exception:
-                return None
-        return g
+    def _dicts(items):
+        return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
-    # Sessions come from the ONE provider-quota plugin's /activity endpoint, which
-    # aggregates the session store + tui_gateway logs + active-sessions registry
-    # SERVER-SIDE (per provider). The client reads sessions from that single plugin
-    # over the Desktop/gateway connection instead of scanning REST itself. An active
-    # session gets a fresh last_active so the client lights it; model → colour.
-    out = []
-    status_busy = False
-    act = _soft(get_json)("/api/plugins/provider-quota/activity") or {}
+    def _time(value):
+        return float(value) if isinstance(value, (int, float)) else 0.0
 
-    # The /activity endpoint only reports is_active (no turn state). The core session
-    # store (/api/sessions) carries a human-readable `last_activity_description` per
-    # session — e.g. "tool running: clarify" while an agent is asking YOU to clarify.
-    # Join by session_id to detect the WAITING-FOR-YOU states without a gateway change.
-    # Collect sessions from the PRIMARY connection AND — always — the local
-    # `hermes serve` backend the Desktop spawned, if any. Desktop chats run on that
-    # local backend (source: desktop); when the primary connection is a REMOTE
-    # gateway its /api/sessions never lists them, so without this merge the Hermes
-    # pet is blind to the very sessions you start from the app.
-    #
-    # A session id can appear in BOTH stores — e.g. a claude-code/imported session
-    # that is LIVE on the local backend but lingers as an ENDED, model-less row on
-    # the remote primary. Dedup must therefore keep the MOST-ALIVE copy per id (open
-    # beats ended; among open, is_active beats idle; then newer last_active wins),
-    # never merely the first one seen — otherwise the primary's dead copy shadows the
-    # local live one and that session (often the Codex/GPT turn) shows no pet point.
-    def _last_active_of(sess):
-        for k in ("last_active", "last_activity_at", "started_at"):
-            v = sess.get(k)
-            if isinstance(v, (int, float)) and v > 0:
-                return float(v)
-        return 0.0
+    def _id(sess):
+        return str(sess.get("session_id") or sess.get("id") or "")
 
-    def _more_alive(new, old):
-        # True when `new` is a livelier representation of the same session than `old`.
-        new_open = new.get("ended_at") is None
-        old_open = old.get("ended_at") is None
-        if new_open != old_open:
-            return new_open
-        if bool(new.get("is_active")) != bool(old.get("is_active")):
-            return bool(new.get("is_active"))
-        return _last_active_of(new) > _last_active_of(old)
+    def _vendor(model):
+        # OpenRouter serves "vendor/model" slugs (qwen/…, deepseek/…, anthropic/…,
+        # openai/…), so ANY "/" means OpenRouter.
+        model = str(model or "").lower()
+        if "/" in model:
+            return "openrouter"
+        if model.startswith("claude"):
+            return "anthropic"
+        if model.startswith(("gpt", "o1", "o3", "o4")) or "codex" in model:
+            return "openai-codex"
+        return ""
 
-    best_by_id = {}
-    order = []          # session ids in first-seen order (stable output)
-    anon = []           # sessions with no id — can't dedup, keep as-is
+    # The plugin follows the gateway's logs: which sessions are mid-turn, and the
+    # provider of each one's latest call. The session store has every profile's rows and
+    # what each is doing. Older gateways lack the all-profiles route, or its ordering.
+    activity = _get("/api/plugins/provider-quota/activity")
+    mid_turn = [s for s in _dicts(activity.get("sessions")) if s.get("is_active")]
+    plugin = {_id(s): s for s in mid_turn}
+    last_provider = activity.get("last_provider") if isinstance(activity.get("last_provider"), dict) else {}
+    rows = _dicts((_get("/api/profiles/sessions?order=recent&limit=30") or _get("/api/sessions?order=recent")
+                   or _get("/api/sessions")).get("sessions"))
 
-    def _ingest(container):
-        if not isinstance(container, dict):
-            return
-        for _s in (container.get("sessions") or []):
-            _sid = _s.get("session_id") or _s.get("id")
-            if not _sid:
-                anon.append(_s)
-                continue
-            _sid = str(_sid)
-            cur = best_by_id.get(_sid)
-            if cur is None:
-                best_by_id[_sid] = _s
-                order.append(_sid)
-            elif _more_alive(_s, cur):
-                best_by_id[_sid] = _s
-
-    def _recent_sessions(getter):
-        return _soft(getter)("/api/sessions?order=recent") or _soft(getter)("/api/sessions")
-
-    try:
-        _ingest(_recent_sessions(get_json))
-        _local_get = _spawned_local_backend_get_json()
-        if _local_get is not None:
-            _ingest(_recent_sessions(_local_get))
-            # If the primary's plugin /activity came back empty (typical when the
-            # primary is a remote gateway but the live sessions are local), let the
-            # local backend's /activity be the fallback list too.
-            if not (act.get("sessions") if isinstance(act, dict) else None):
-                _local_act = _soft(_local_get)("/api/plugins/provider-quota/activity")
-                if isinstance(_local_act, dict) and _local_act.get("sessions"):
-                    act = _local_act
-    except Exception:
-        pass
-
-    merged_sessions = [best_by_id[i] for i in order] + anon
-    store_by_id = {i: best_by_id[i] for i in order}
-    _sess = {"sessions": merged_sessions}
-
-    def _store(sess):
-        return store_by_id.get(str(sess.get("session_id") or ""), {})
-
-    # Hermes describes a session's step as "tool running: <name>" while the tool is
-    # PENDING — blocked waiting on YOU — and "executing tool: <name>" once it's been
-    # approved and is actually running. So a PENDING tool means attention:
-    #   - an INPUT prompt (clarify / ask / …) → input
-    #   - an ACTION awaiting your APPROVAL (terminal / patch / edit / write / …) →
-    #     permission — anything that isn't a plain read-only tool.
+    # Hermes labels a tool "executing tool: <name>" when it starts and, every 30 s until it
+    # returns, "tool running: <name>". So a tool at work is just that, however long it
+    # takes, unless it's one that asks YOU something: that waits for as long as it runs.
+    # A wait on you, for an answer or an APPROVAL, has a label of its own, but it can come a
+    # minute late. The plugin reports an approval at once.
+    _TOOL = re.compile(r"(?:executing tool|tool running(?: \(\d+s\))?): *(\S+)")
     _INPUT_TOOLS = ("clarify", "ask_user", "askuser", "ask_followup", "ask_question",
                     "request_input", "user_input", "get_input", "elicit", "prompt_user")
-    # Read-only tools are auto-approved (a pending read is transient, not "permission").
-    _READONLY_TOOLS = ("read", "grep", "glob", "ls", "list", "search", "find", "cat",
-                       "view", "fetch", "web", "todo", "think", "plan", "notebook_read")
     _INPUT_PHRASES = ("waiting for input", "awaiting input", "needs input", "input needed",
-                      "awaiting your response", "waiting for you", "awaiting user")
+                      "awaiting your response", "waiting for you", "waiting for user", "awaiting user",
+                      "waiting for a one-time code")
     _PERM_PHRASES = ("permission", "approval", "awaiting approval", "needs approval",
                      "awaiting your approval", "permission required", "waiting for approval")
 
-    def _matches(tool, names):
-        return any(tool == t or tool.startswith(t) for t in names)
-
     def _attention(sess):
-        # Explicit gateway flags win if the gateway ever reports them.
-        if any(sess.get(k) is True for k in ("needs_permission", "awaiting_approval", "permission_required")):
+        seen = plugin.get(_id(sess), {})
+
+        def flagged(*flags):
+            return any(source.get(flag) is True for source in (sess, seen) for flag in flags)
+
+        # Explicit flags win: the plugin's, or the gateway's own if it ever reports them.
+        if flagged("needs_permission", "awaiting_approval", "permission_required"):
             return "permission"
-        if any(sess.get(k) is True for k in ("needs_input", "awaiting_input", "input_required")):
+        if flagged("needs_input", "awaiting_input", "input_required"):
             return "input"
         st = str(sess.get("state") or sess.get("status") or "").lower()
         if st in ("permission", "awaiting_approval", "approval", "needs_permission"):
             return "permission"
         if st in ("waiting", "awaiting_input", "needs_input", "input_required"):
             return "input"
-        # Else derive from the activity description (the session's own, else the store's).
-        d = str(sess.get("last_activity_description") or _store(sess).get("last_activity_description") or "").lower()
+        # Else derive from the activity description. It's saved at most once a minute, and a
+        # session logs nothing while it waits for you: one that has logged since has moved on.
+        if _time(seen.get("last_log_at")) > _time(sess.get("last_activity_at")) + 1:
+            return ""
+        d = str(sess.get("last_activity_description") or "").lower()
         if any(p in d for p in _PERM_PHRASES):
             return "permission"
-        if any(p in d for p in _INPUT_PHRASES):
+        tool = _TOOL.search(d)
+        if any(p in d for p in _INPUT_PHRASES) or (tool and tool.group(1).startswith(_INPUT_TOOLS)):
             return "input"
-        # PENDING tool ("tool running: X") — waiting on you. "executing tool: X" is
-        # already approved and just working, so it is deliberately NOT matched here.
-        if "tool running:" in d:
-            tool = d.split("tool running:", 1)[1].strip()
-            if _matches(tool, _INPUT_TOOLS):
-                return "input"
-            if not _matches(tool, _READONLY_TOOLS):
-                return "permission"
         return ""
 
-    # A session is LIVE when it's still OPEN (ended_at is None) AND the gateway's
-    # is_active flag says a turn is running. is_active is AUTHORITATIVE: the gateway
-    # keeps it True for the whole turn (even a long Desktop generation that doesn't
-    # bump last_active) and flips it False the INSTANT the turn completes or is
-    # stopped. So we must NOT resurrect a finished-but-open session from a stale
-    # "receiving stream response" description — that's the "pet stayed active after
-    # the turn finished" bug. Ended sessions never dot (honours "only active").
-    #
-    # Only when the gateway OMITS is_active entirely (older/partial store rows) do we
-    # fall back to a freshness gate: recent activity within _FRESH, which also
-    # rejects LEAKED sessions left open for days frozen at "starting API call #1".
     _FRESH = 120.0
     now = time.time()
 
@@ -521,57 +402,73 @@ if ENDPOINT == "--activity":
                 return float(v)
         return 0.0
 
-    def _live(sess):
-        ia = sess.get("is_active")
-        if isinstance(ia, bool):
-            return ia                       # authoritative — trust it, True or False
-        # is_active absent: fall back to plain recency (and never resurrect a leaked
-        # days-old session).
-        la = _last_activity(sess)
-        return bool(la) and (now - la) <= _FRESH
+    def _live(row):
+        # Mid-turn, not merely open. The gateway empties the activity description the
+        # moment a turn completes or is stopped, while is_active only means "touched in
+        # the last 5 minutes" and outlasts it. But a turn that runs is touched every minute
+        # or so, even in a long tool call or while it waits for you: one that isn't died
+        # with its gateway, whatever its description or the plugin still says.
+        doing, turn = row.get("last_activity_description"), plugin.get(_id(row), {})
+        if row.get("ended_at") is not None:
+            return False
+        if doing == "":
+            # It's saved at most once a minute, so it can't speak for a turn begun since
+            # (a quick reply to the last one). The log can, and the webchat for its bots;
+            # a desktop lease can't: it only says the chat is open. Some turns end without
+            # a line in the log, but one that runs shows in the store every minute or so.
+            began = _time(turn.get("started_at"))
+            return turn.get("surface") == "webchat" or (
+                turn.get("surface") in ("agent", "tui")
+                and began > _time(row.get("last_activity_at"))
+                and now - max(began, _last_activity(row)) <= _FRESH)
+        if isinstance(row.get("is_active"), bool):
+            return row["is_active"]
+        # is_active absent (older gateways): plain recency, which never resurrects a
+        # session leaked open for days.
+        return now - _last_activity(row) <= _FRESH
 
-    store_list = _sess.get("sessions") if isinstance(_sess, dict) else None
-    plugin_live = [s for s in (act.get("sessions") or []) if s.get("is_active")]
-    if store_list:
-        candidates = [s for s in store_list if s.get("ended_at") is None and _live(s)]
-        candidates += [s for s in plugin_live if str(s.get("session_id") or "") not in store_by_id]
-    else:
-        candidates = plugin_live
+    def _named(provider):
+        # What Hermes writes when it has no provider's name, or the session mixes models.
+        return "" if provider in (None, "unknown", "none", "moa") else str(provider)
 
-    for s in candidates:
-        att = _attention(s)
-        # A session waiting for YOU counts as ATTENTION, not "busy" — don't let it set
-        # the aggregate busy flag (the pet should wave, not read as working).
-        if att == "":
-            status_busy = True
-        # Colour by the LIVE model from the store session (falling back to the joined
-        # store entry, then billing/provider). Multi-model → one wedge per family.
-        st = _store(s)
-        src = st if (st.get("model") or st.get("models")) else s
-        model_list = ([src["model"]] if src.get("model") else []) + (src.get("models") or [])
-        families = []
-        for m in model_list:
-            fam = _dot_provider({"model": m})
-            if fam and fam not in families:
-                families.append(fam)
-        if not families:
-            fam = _dot_provider({"model": src.get("model"), "billing_provider": src.get("billing_provider")}) or _dot_provider(s)
-            families = [fam] if fam else []
-        out.append({
-            # Pass through the gateway's REAL is_active (default True only when the
-            # store omits it — those rows were admitted via the freshness fallback),
-            # so the app keeps is_active as its authoritative liveness signal and its
-            # own zombie/ended-grace backstops still apply.
-            "is_active": s.get("is_active") if isinstance(s.get("is_active"), bool) else True,
-            "ended_at": s.get("ended_at"),
-            "last_active": _last_activity(s) or now,
-            "billing_provider": _dot_provider({"model": src.get("model"), "billing_provider": src.get("billing_provider")}) or _dot_provider(s),
-            "provider": src.get("provider") or s.get("provider"),
-            "providers": families,
+    def _provider(row):
+        # The provider the session is on NOW. The store keeps the first one it was billed
+        # to, so after a fallback or switch only the plugin is right — except for webchat
+        # bots, whose provider an older plugin guesses from the bot's name.
+        seen, billed = plugin.get(_id(row), {}), _named(row.get("billing_provider"))
+        named = _named(seen.get("provider")) or _named(last_provider.get(_id(row))) or _named(row.get("provider"))
+        return billed or named if seen.get("surface") == "webchat" else named or billed
+
+    def _entry(sess, provider, att=""):
+        vendor = _vendor(sess.get("model") or plugin.get(_id(sess), {}).get("model"))
+        return {
+            "is_active": True,
+            "ended_at": None,
+            # The plugin already drops a turn that went silent; a row has its own clock.
+            "last_active": now if _id(sess) in plugin else _last_activity(sess) or now,
+            "provider": provider,
+            # The model's vendor: colours a session whose provider isn't known yet.
+            "providers": [vendor] if vendor else [],
             "needs_input": att == "input",
             "needs_permission": att == "permission",
-        })
-    emit(json.dumps({"agents": 0, "status_busy": status_busy, "sessions": out}).encode())
+        }
+
+    # A chat that moved to a new id when it was compacted still covers its older ones.
+    known = {_id(r) for r in rows}.union(*(r.get("_lineage_ids") or () for r in rows))
+    subagents = [r for r in rows if r.get("source") == "subagent"]
+    live = [r for r in rows if r not in subagents and _live(r)] + [s for s in mid_turn if _id(s) not in known]
+    out = [_entry(s, _provider(s), _attention(s)) for s in live]
+    # Work behind a session (a subagent, a review beside its turn) isn't a session of its
+    # own, but it goes on after the session's turn ends and may use another provider. That
+    # provider is in use too, so it's shown unless a session already shows it.
+    for s in _dicts(activity.get("background")) + [r for r in subagents if _live(r)]:
+        provider = _named(s.get("provider")) or _named(s.get("billing_provider"))
+        if provider and provider not in [o["provider"] for o in out]:
+            out.append(_entry(s, provider))
+    # A session waiting for YOU counts as ATTENTION, not "busy" (the pet should wave,
+    # not read as working).
+    busy = any(not (o["needs_input"] or o["needs_permission"]) for o in out)
+    emit(json.dumps({"agents": 0, "status_busy": busy, "sessions": out}).encode())
     sys.exit(0)
 
 # --- Normal single-endpoint mode. ---

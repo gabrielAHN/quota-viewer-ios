@@ -23,6 +23,7 @@ class ProviderQuotas < Formula
     app = prefix/"Provider Quotas.app"
     (app/"Contents/MacOS").install "ProviderQuotaMenuBar"
     (app/"Contents").install "menubar/Info.plist"
+    (app/"Contents/Resources").install "pets"
     system "codesign", "--force", "--sign", "-", app
 
     # Data helpers the app shells out to (the app finds them here, on PATH).

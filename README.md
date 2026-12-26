@@ -130,16 +130,23 @@ On a Hermes **gateway host**, install the plugin with `./install.sh` (then
 - **Provider rows** — a usage bar in the provider's colour; click to expand for
   per-window bars, reset times, and details. The **eye** hides a provider
   (collapsing its row and dropping its dots); click the hidden row to restore it.
+  **Drag** a row up or down to move the provider; its dots follow, and the order is
+  kept.
 - **Menu-bar dots** — one coloured dot per provider, grouped by source. A dot
   **glows** in its colour while that provider has a session running now; an
   offline / out-of-quota provider gets a red ring. A transient error keeps the
   last-known quota (cached ~15 min), so a blip doesn't read as an outage.
 - **Session pets** — one animated pet per source, with a **glowing point per
-  running session** in the session's provider colour (a multi-model session shows
-  one glowing point per model); points clear the instant a session ends. Hermes
-  reads the gateway's live sessions (incl. subagent / background turns); Local
-  reads `claude` / `codex` / `opencode` sessions on this Mac. Resize / switch pets
-  from the source header; art comes from the [petdex](https://petdex.dev) catalog.
+  running session** in the colour of the provider the session is on right now;
+  points clear the instant a session ends. Past four sessions they gather into one
+  numbered point per provider colour (accounts of one provider share a colour), with
+  the sessions waiting for you kept apart while there's room. Hermes reads the live
+  sessions of the gateway it's connected to, on the providers that gateway lists; a
+  subagent or background turn adds a point when it uses a provider no session is
+  showing.
+  Local reads `claude` / `codex` / `opencode` sessions on this Mac. Resize / switch
+  pets from the source header; **Kotaro** ships with the app and the rest of the
+  art comes from the [petdex](https://petdex.dev) catalog.
 - **Both sources at once** — no fallback; a disconnected source's providers still
   list as **Disconnected**.
 
