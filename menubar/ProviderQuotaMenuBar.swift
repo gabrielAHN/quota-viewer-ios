@@ -599,6 +599,60 @@ struct PetTile: Equatable {
     var sourceKey: String = ""
 }
 
+// What a pet does between the loops of its sheet, if a tricks.json sits beside it (Kotaro):
+// things of its own, and games with the points of the running sessions. A frame every 0.1 s.
+struct PetTricks {
+    struct Trick: Decodable {
+        let name: String
+        let frames: [Int]
+        let ball: [[Int]]?   // a game: the middle of the point in each frame, and a 1 while it's behind the pet
+        let train: Int?      // the points of up to maxPoints sessions go that way, each so many frames after the one before it
+        let idle: Bool?      // only while nothing runs
+
+        // Where the point of a game is, and how far it has left its place in the row (0…1).
+        func point(at tick: Int) -> (x: CGFloat, y: CGFloat, away: CGFloat, behind: Bool) {
+            let way = ball ?? [[0, 0]], now = min(max(tick, 0), way.count - 1)
+            let left = way.firstIndex { $0 != way[0] } ?? 0, back = way.lastIndex { $0 != way[0] } ?? 0
+            let away = max(0, min(now - left + 1, back + 1 - now, 4))
+            return (CGFloat(way[now][0]), CGFloat(way[now][1]), CGFloat(away) / 4, way[now].count > 2)
+        }
+    }
+    let sheet: NSImage
+    let frame: NSSize
+    let tricks: [Trick]
+
+    init?(of pet: PetInfo) {
+        struct File: Decodable { let frame: [CGFloat]; let tricks: [Trick] }
+        var folder = pet.spritesheetURL.deletingLastPathComponent()
+        // A plain copy of one of the app's own pets, without its tricks, does the app's.
+        if let own = PetCatalog.bundledDir?.appendingPathComponent(pet.id),
+           !FileManager.default.fileExists(atPath: folder.appendingPathComponent("tricks.json").path),
+           FileManager.default.contentsEqual(atPath: pet.spritesheetURL.path, andPath: own.appendingPathComponent(pet.spritesheetURL.lastPathComponent).path) {
+            folder = own
+        }
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("tricks.json")),
+              let file = try? JSONDecoder().decode(File.self, from: data), file.frame.count == 2, file.frame.allSatisfy({ $0 >= 1 }),
+              let sheet = ActivityPetsView.decodedSprite(at: folder.appendingPathComponent("tricks.webp")) else { return nil }
+        self.sheet = sheet
+        frame = NSSize(width: file.frame[0], height: file.frame[1])
+        // A pet of your own can come with anything: leave out what the sheet doesn't hold.
+        let count = Int(sheet.size.width / frame.width) * Int(sheet.size.height / frame.height)
+        tricks = file.tricks.filter { trick in
+            let way = trick.ball ?? trick.frames.map { _ in [0, 0] }
+            return !trick.frames.isEmpty && trick.frames.allSatisfy((0..<count).contains)
+                && way.count == trick.frames.count && way.allSatisfy { $0.count > 1 }
+                && (0...trick.frames.count).contains(trick.train ?? 0)
+        }
+    }
+
+    // Where a frame is in the sheet.
+    func source(_ index: Int) -> NSRect {
+        let across = Int(sheet.size.width / frame.width)
+        return NSRect(x: CGFloat(index % across) * frame.width, y: sheet.size.height - CGFloat(index / across + 1) * frame.height,
+                      width: frame.width, height: frame.height)
+    }
+}
+
 enum PetCatalog {
     static var petsDir: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/pets")
@@ -742,6 +796,17 @@ final class ActivityPetsView: NSView {
     // short row runs into blank cells and the pet flickers/vanishes. Derived once
     // per sheet by scanning alpha (see detectFramesPerRow) and cached by pet id.
     private var frameCounts: [String: [Int]] = [:]
+    private var tricks: [String: PetTricks] = [:]
+    // What a pet with tricks is up to.
+    struct Play {
+        var tick: Int?                       // how far into its trick it is; nil while it keeps to its sheet
+        var trick = -1                       // the one it does now, or did last
+        var wait = Int.random(in: 20...50)   // ticks until the next one
+        var bag: [Int] = []                  // the ones still to come before any comes again
+        var point = 0, hex = ""              // the point it picked for a game
+    }
+    private var plays: [String: Play] = [:]
+    static var reducesMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     var onMove: ((CGFloat, CGFloat) -> Void)?
     var onSelect: ((ProviderActivityInstance) -> Void)?
     // Right-click actions: turn a source's pet off, or resize all the pets.
@@ -764,6 +829,7 @@ final class ActivityPetsView: NSView {
     var tiles: [PetTile] = [] {
         didSet {
             loadArt()
+            plays = plays.filter { play in tiles.contains { player($0) == play.key } }    // a pet that comes back starts afresh
             rebuildToolTips()
             needsDisplay = true
         }
@@ -787,6 +853,7 @@ final class ActivityPetsView: NSView {
             if sheetCache[pet.id] == nil, let img = Self.decodedSprite(at: pet.spritesheetURL) {
                 sheetCache[pet.id] = img
                 frameCounts[pet.id] = Self.detectFramesPerRow(img)
+                tricks[pet.id] = PetTricks(of: pet)
             }
             if thumbCache[pet.id] == nil, let url = pet.thumbnailURL, let img = NSImage(contentsOf: url) {
                 thumbCache[pet.id] = img
@@ -846,6 +913,7 @@ final class ActivityPetsView: NSView {
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
             phase = (phase + 1) % 1680
+            tiles.forEach(step)
             needsDisplay = true
         }
         // Run in .common modes so the pet keeps animating while the status-bar
@@ -1033,15 +1101,19 @@ final class ActivityPetsView: NSView {
                 width: frameWidth,
                 height: frameHeight
             )
-            let previousInterpolation = NSGraphicsContext.current?.imageInterpolation
-            NSGraphicsContext.current?.imageInterpolation = .none
-            image.draw(in: target, from: source, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
-            if let previousInterpolation {
-                NSGraphicsContext.current?.imageInterpolation = previousInterpolation
-            }
+            drawFrame(source, of: image, in: target)
             return
         }
         thumbnail?.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
+    }
+
+    private func drawFrame(_ source: NSRect, of sheet: NSImage, in target: NSRect) {
+        let previousInterpolation = NSGraphicsContext.current?.imageInterpolation
+        NSGraphicsContext.current?.imageInterpolation = .none
+        sheet.draw(in: target, from: source, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+        if let previousInterpolation {
+            NSGraphicsContext.current?.imageInterpolation = previousInterpolation
+        }
     }
 
     // What the row under a pet shows: a point for each session while they fit side by
@@ -1072,6 +1144,151 @@ final class ActivityPetsView: NSView {
         (color.usingColorSpace(.genericGamma22Gray)?.whiteComponent ?? 0) > 0.63 ? NSColor(white: 0.08, alpha: 1) : .white
     }
 
+    private func player(_ tile: PetTile) -> String { "\(tile.sourceKey)/\(tile.pet?.id ?? "")" }
+
+    // The points in a game: the one the pet picked, or another of that colour once it's gone, and in a train
+    // the running ones after it, as many as make it home before the trick is over.
+    private func inPlay(_ play: Play, train: Bool, _ marks: [SessionMark]) -> [Int] {
+        let running = marks.indices.filter { marks[$0].busy }, same = running.filter { marks[$0].hex == play.hex }
+        guard let first = same.contains(play.point) ? play.point : same.first else { return [] }
+        return train ? Array((running.filter { $0 >= first } + running.filter { $0 < first }).prefix(Self.maxPoints)) : [first]
+    }
+
+    // One tick of what a pet with tricks is up to. It keeps to its sheet for a while, then does a trick: each one
+    // once before any comes again. It drops everything for a session that waits for you or a source that fails.
+    private func step(_ tile: PetTile) {
+        guard let tricks = tile.pet.flatMap({ self.tricks[$0.id] })?.tricks else { return }
+        let marks = Self.points(tile.sessions).map { $0.mark }, running = marks.contains(where: \.busy)
+        let free = (tile.instance.status == "working" || tile.instance.sleeping) && !Self.reducesMotion()
+        func fits(_ trick: PetTricks.Trick) -> Bool { free && (running ? trick.idle != true : trick.ball == nil) }
+
+        var play = plays[player(tile)] ?? Play()
+        defer { plays[player(tile)] = play }
+        if let tick = play.tick {
+            let trick = tricks[play.trick]
+            if tick + 1 < trick.frames.count, fits(trick), trick.ball == nil || !inPlay(play, train: false, marks).isEmpty {
+                play.tick = tick + 1
+                return
+            }
+            play.tick = nil
+            play.wait = running ? .random(in: 40...90) : .random(in: 80...200)
+        }
+        play.wait = min(play.wait - 1, running ? 90 : 200)
+        guard play.wait <= 0, free else { return }
+        if !play.bag.contains(where: { fits(tricks[$0]) }) {
+            play.bag = tricks.indices.filter { $0 != play.trick }.shuffled() + tricks.indices.filter { $0 == play.trick }
+        }
+        guard let next = play.bag.firstIndex(where: { fits(tricks[$0]) }) else { return }
+        play.trick = play.bag.remove(at: next)
+        play.tick = 0
+        if let point = marks.indices.filter({ marks[$0].busy }).randomElement() {
+            play.point = point
+            play.hex = marks[point].hex
+        }
+    }
+
+    private static let pointFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    private static let disc: CGFloat = 2      // hugs its point
+    private typealias Point = (mark: SessionMark, number: NSAttributedString?, rect: NSRect)
+
+    private static func pill(_ rect: NSRect) -> NSBezierPath {
+        NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
+    }
+
+    // The row under a pet, around its middle, and how much it shrinks to fit the tile.
+    private static func row(_ marks: [SessionMark]) -> (points: [Point], scale: CGFloat) {
+        guard !marks.isEmpty else { return ([], 1) }
+        let points = Self.points(marks).map { mark, count -> (mark: SessionMark, number: NSAttributedString?, size: NSSize) in
+            guard count > 1 else { return (mark, nil, NSSize(width: 6, height: 6)) }
+            let number = NSAttributedString(string: "\(count)", attributes: [.font: pointFont, .foregroundColor: ink(on: NSColor(activityHex: mark.hex) ?? .hermesBlue)])
+            return (mark, number, NSSize(width: max(11, ceil(number.size().width) + 6), height: 11))
+        }
+        let gap: CGFloat = 3    // keeps the glows apart
+        let width = points.reduce(0) { $0 + $1.size.width + 2 * disc } + gap * CGFloat(points.count - 1)
+        // A badge on the last point reaches past its disc.
+        let badge: CGFloat = points.last.map { $0.mark.needsInput || $0.mark.needsPermission } == true ? 3.6 : 0
+        // Centred under the pet, clear of the bottom edge so the glow isn't clipped, and
+        // moved over or shrunk when it must be to fit the FIXED tile width — points never overlap.
+        let room = tileWidth - 2, scale = min(1, room / (width + badge))
+        var x = min(-width / 2, room / scale / 2 - badge - width)
+        return (points.map { point in
+            defer { x += point.size.width + 2 * disc + gap }
+            return (point.mark, point.number, NSRect(x: x + disc, y: -point.size.height / 2, width: point.size.width, height: point.size.height))
+        }, scale)
+    }
+
+    // One point, in the colour of the provider its session runs on — glowing while busy, plain while it waits for you.
+    private func drawPoint(_ mark: SessionMark, _ number: NSAttributedString?, in rect: NSRect, beat: Int) {
+        // Small orange "input" badge at a point's top-right (waiting for you) —
+        // sits mostly OUTSIDE the point so its own colour still shows.
+        // A "needs you" ICON at the point's TOP-RIGHT (no ring) — same amber chip
+        // across ALL providers so it reads consistently, with a thin dark rim so
+        // it pops on any point colour. Shape says which kind: a caret for input.
+        func drawInputBadge(_ dotRect: NSRect) {
+            let bd: CGFloat = 7
+            let br = NSRect(x: dotRect.maxX - 2.4, y: dotRect.maxY - 2.4, width: bd, height: bd)
+            NSColor.black.withAlphaComponent(0.35).setStroke()
+            let rim = NSBezierPath(ovalIn: br.insetBy(dx: -0.5, dy: -0.5)); rim.lineWidth = 1; rim.stroke()
+            NSColor.hermesYellow.setFill()
+            NSBezierPath(ovalIn: br).fill()
+            NSColor.white.withAlphaComponent(0.95).setStroke()
+            let outline = NSBezierPath(ovalIn: br); outline.lineWidth = 0.7; outline.stroke()
+            // white input caret (text cursor) — "your turn".
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: NSRect(x: br.midX - 0.65, y: br.midY - 2, width: 1.3, height: 4),
+                         xRadius: 0.65, yRadius: 0.65).fill()
+        }
+        // Permission / approval prompt — the SAME amber chip, but a white LOCK.
+        func drawPermissionBadge(_ dotRect: NSRect) {
+            let bd: CGFloat = 7
+            let br = NSRect(x: dotRect.maxX - 2.4, y: dotRect.maxY - 2.4, width: bd, height: bd)
+            NSColor.black.withAlphaComponent(0.35).setStroke()
+            let rim = NSBezierPath(ovalIn: br.insetBy(dx: -0.5, dy: -0.5)); rim.lineWidth = 1; rim.stroke()
+            NSColor.hermesYellow.setFill()
+            NSBezierPath(ovalIn: br).fill()
+            NSColor.white.withAlphaComponent(0.95).setStroke()
+            let outline = NSBezierPath(ovalIn: br); outline.lineWidth = 0.7; outline.stroke()
+            // mini lock: a white body + a thin white shackle arc on top.
+            NSColor.white.setFill()
+            let body = NSRect(x: br.midX - 1.5, y: br.minY + 1.7, width: 3, height: 2.2)
+            NSBezierPath(roundedRect: body, xRadius: 0.6, yRadius: 0.6).fill()
+            NSColor.white.setStroke()
+            let shackle = NSBezierPath()
+            shackle.appendArc(withCenter: NSPoint(x: br.midX, y: body.maxY), radius: 0.95, startAngle: 0, endAngle: 180)
+            shackle.lineWidth = 0.6
+            shackle.stroke()
+        }
+        let color = NSColor(activityHex: mark.hex) ?? .hermesBlue
+        if mark.busy {
+            // A running session glows in its colour, matching the menu-bar dots: a
+            // soft wash + a shadow-glow that pulses and enlarges on a ~1s beat.
+            let g = CGFloat((sin(Double(phase) * .pi / 5 + Double(beat)) + 1) * 0.5)
+            color.withAlphaComponent(0.22).setFill()
+            Self.pill(rect.insetBy(dx: -2.5 - g, dy: -2.5 - g)).fill()
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = color.withAlphaComponent(0.95)
+            shadow.shadowBlurRadius = 2.5 + 2.5 * g
+            shadow.shadowOffset = .zero
+            shadow.set()
+            color.setFill()
+            Self.pill(rect).fill()
+            Self.pill(rect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        color.setFill()
+        Self.pill(rect).fill()
+        let outline = Self.pill(rect)
+        NSColor.white.withAlphaComponent(0.85).setStroke()
+        outline.lineWidth = 0.75
+        outline.stroke()
+        if let number {
+            number.draw(at: NSPoint(x: rect.midX - number.size().width / 2, y: rect.midY - Self.pointFont.capHeight / 2 + Self.pointFont.descender))
+        }
+        if mark.needsPermission { drawPermissionBadge(rect) }
+        else if mark.needsInput { drawInputBadge(rect) }
+    }
+
     private func drawPet(_ tile: PetTile, rect tileRect: NSRect) {
         let instance = tile.instance
         let sheet = tile.pet.flatMap { sheetCache[$0.id] }
@@ -1081,8 +1298,11 @@ final class ActivityPetsView: NSView {
         let failed = instance.failed
         let recovered = instance.status == "recovered"
         // Pet sits in the upper part; the bottom ~14pt is a dedicated dots row.
-        let petRect = NSRect(x: tileRect.minX + 2, y: tileRect.minY + 16, width: 52, height: 56.3)
-        let halo = NSBezierPath(ovalIn: NSRect(x: petRect.minX + 4, y: petRect.minY + 5, width: petRect.width - 8, height: petRect.height - 10))
+        // One with tricks is pixel art, 48 x 52 squares a frame: a whole point for each, or some come out wider than others.
+        let squares = tile.pet.flatMap { tricks[$0.id] } != nil
+        let petRect = squares ? NSRect(x: tileRect.minX + 4, y: tileRect.minY + 16, width: 48, height: 52)
+            : NSRect(x: tileRect.minX + 2, y: tileRect.minY + 16, width: 52, height: 56.3)
+        let halo = NSBezierPath(ovalIn: NSRect(x: tileRect.minX + 6, y: tileRect.minY + 21, width: 44, height: 46.3))
         // Hermes blue is the primary halo accent; status recolours it.
         // "waiting" (needs-your-input) deliberately keeps the NORMAL halo — the pet
         // signals input only by WAVING (drawNukey row 3), never with a pet badge/tint;
@@ -1091,115 +1311,63 @@ final class ActivityPetsView: NSView {
         let haloPulse = CGFloat((sin(Double(phase) * .pi / 6) + 1) * 0.035)
         haloColor.withAlphaComponent((working || failed || recovered ? 0.17 : 0.09) + haloPulse).setFill()
         halo.fill()
-        drawNukey(instance, image: sheet, thumbnail: thumb, rowFrames: rowFrames, in: petRect)
 
-        // The sessions, in a dedicated row ALONG THE BOTTOM (below the pet, on dark
-        // backing discs so they stand out against the pet's own colour), in the colour of
-        // the provider they run on — glowing while busy, plain while they wait for you.
-        if !tile.sessions.isEmpty {
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
-            let points = Self.points(tile.sessions).map { mark, count -> (mark: SessionMark, number: NSAttributedString?, size: NSSize) in
-                guard count > 1 else { return (mark, nil, NSSize(width: 6, height: 6)) }
-                let number = NSAttributedString(string: "\(count)", attributes: [.font: font, .foregroundColor: Self.ink(on: NSColor(activityHex: mark.hex) ?? .hermesBlue)])
-                return (mark, number, NSSize(width: max(11, ceil(number.size().width) + 6), height: 11))
+        // The trick it does now, and the points it plays with.
+        let row = Self.row(tile.sessions)
+        var trick: (sheet: PetTricks, frame: Int)?, balls: [Int: (x: CGFloat, y: CGFloat, away: CGFloat, behind: Bool)] = [:]
+        if let sheet = tile.pet.flatMap({ tricks[$0.id] }), let play = plays[player(tile)], let tick = play.tick {
+            let now = sheet.tricks[play.trick]
+            trick = (sheet, now.frames[tick])
+            if now.ball != nil {
+                for (turn, index) in inPlay(play, train: now.train != nil, row.points.map { $0.mark }).enumerated() {
+                    balls[index] = now.point(at: tick - turn * (now.train ?? 0))
+                }
             }
-            let disc: CGFloat = 2, gap: CGFloat = 3    // the disc hugs its point; the gap keeps the glows apart
-            let width = points.reduce(0) { $0 + $1.size.width + 2 * disc } + gap * CGFloat(points.count - 1)
-            // A badge on the last point reaches past its disc.
-            let badge: CGFloat = points.last.map { $0.mark.needsInput || $0.mark.needsPermission } == true ? 3.6 : 0
-            // Centred under the pet, clear of the bottom edge so the glow isn't clipped, and
-            // moved over or shrunk when it must be to fit the FIXED tile width — points never overlap.
-            let room = Self.tileWidth - 2, scale = min(1, room / (width + badge))
+        }
+        // A point in its place in the row or, in a game, on its way. One alone grows as large as a numbered one, several
+        // stay smaller so they don't hide each other, and the glow stays inside the tile.
+        func drawSession(_ index: Int) {
+            let point = row.points[index]
+            var middle = NSPoint(x: tileRect.midX + point.rect.midX * row.scale, y: tileRect.minY + 9.5), size = point.rect.size, scale = row.scale
+            if let ball = balls[index], let frame = trick?.sheet.frame {
+                func mix(_ place: CGFloat, _ game: CGFloat) -> CGFloat { place + (game - place) * ball.away }
+                let least: CGFloat = balls.count > 1 ? 8 : 11
+                let out = NSSize(width: max(size.width, least), height: max(size.height, least)), reach = out.width / 2 + 3.5
+                let x = petRect.minX + ball.x * petRect.width / frame.width, y = petRect.maxY - ball.y * petRect.height / frame.height
+                middle = NSPoint(x: mix(middle.x, min(max(x, tileRect.minX + reach), tileRect.maxX - reach)), y: mix(middle.y, y))
+                size = NSSize(width: mix(size.width, out.width), height: mix(size.height, out.height))
+                scale = mix(scale, 1)
+            }
             NSGraphicsContext.saveGraphicsState()
             let place = NSAffineTransform()
-            place.translateX(by: tileRect.midX, yBy: tileRect.minY + 9.5)
+            place.translateX(by: middle.x, yBy: middle.y)
             place.scale(by: scale)
             place.concat()
-            var x = min(-width / 2, room / scale / 2 - badge - width)
-            let rects = points.map { point -> NSRect in
-                defer { x += point.size.width + 2 * disc + gap }
-                return NSRect(x: x + disc, y: -point.size.height / 2, width: point.size.width, height: point.size.height)
-            }
-            func shape(_ rect: NSRect) -> NSBezierPath {
-                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
-            }
-            for (point, rect) in zip(points, rects) {
-                NSColor.black.withAlphaComponent(point.mark.busy ? 0.42 : 0.3).setFill()
-                shape(rect.insetBy(dx: -disc, dy: -disc)).fill()
-            }
-            // Small orange "input" badge at a point's top-right (waiting for you) —
-            // sits mostly OUTSIDE the point so its own colour still shows.
-            // A "needs you" ICON at the point's TOP-RIGHT (no ring) — same amber chip
-            // across ALL providers so it reads consistently, with a thin dark rim so
-            // it pops on any point colour. Shape says which kind: a caret for input.
-            func drawInputBadge(_ dotRect: NSRect) {
-                let bd: CGFloat = 7
-                let br = NSRect(x: dotRect.maxX - 2.4, y: dotRect.maxY - 2.4, width: bd, height: bd)
-                NSColor.black.withAlphaComponent(0.35).setStroke()
-                let rim = NSBezierPath(ovalIn: br.insetBy(dx: -0.5, dy: -0.5)); rim.lineWidth = 1; rim.stroke()
-                NSColor.hermesYellow.setFill()
-                NSBezierPath(ovalIn: br).fill()
-                NSColor.white.withAlphaComponent(0.95).setStroke()
-                let outline = NSBezierPath(ovalIn: br); outline.lineWidth = 0.7; outline.stroke()
-                // white input caret (text cursor) — "your turn".
-                NSColor.white.setFill()
-                NSBezierPath(roundedRect: NSRect(x: br.midX - 0.65, y: br.midY - 2, width: 1.3, height: 4),
-                             xRadius: 0.65, yRadius: 0.65).fill()
-            }
-            // Permission / approval prompt — the SAME amber chip, but a white LOCK.
-            func drawPermissionBadge(_ dotRect: NSRect) {
-                let bd: CGFloat = 7
-                let br = NSRect(x: dotRect.maxX - 2.4, y: dotRect.maxY - 2.4, width: bd, height: bd)
-                NSColor.black.withAlphaComponent(0.35).setStroke()
-                let rim = NSBezierPath(ovalIn: br.insetBy(dx: -0.5, dy: -0.5)); rim.lineWidth = 1; rim.stroke()
-                NSColor.hermesYellow.setFill()
-                NSBezierPath(ovalIn: br).fill()
-                NSColor.white.withAlphaComponent(0.95).setStroke()
-                let outline = NSBezierPath(ovalIn: br); outline.lineWidth = 0.7; outline.stroke()
-                // mini lock: a white body + a thin white shackle arc on top.
-                NSColor.white.setFill()
-                let body = NSRect(x: br.midX - 1.5, y: br.minY + 1.7, width: 3, height: 2.2)
-                NSBezierPath(roundedRect: body, xRadius: 0.6, yRadius: 0.6).fill()
-                NSColor.white.setStroke()
-                let shackle = NSBezierPath()
-                shackle.appendArc(withCenter: NSPoint(x: br.midX, y: body.maxY), radius: 0.95, startAngle: 0, endAngle: 180)
-                shackle.lineWidth = 0.6
-                shackle.stroke()
-            }
-            for (index, (point, rect)) in zip(points, rects).enumerated() {
-                let mark = point.mark
-                let color = NSColor(activityHex: mark.hex) ?? .hermesBlue
-                if mark.busy {
-                    // A running session glows in its colour, matching the menu-bar dots: a
-                    // soft wash + a shadow-glow that pulses and enlarges on a ~1s beat.
-                    let g = CGFloat((sin(Double(phase) * .pi / 5 + Double(index)) + 1) * 0.5)
-                    color.withAlphaComponent(0.22).setFill()
-                    shape(rect.insetBy(dx: -2.5 - g, dy: -2.5 - g)).fill()
-                    NSGraphicsContext.saveGraphicsState()
-                    let shadow = NSShadow()
-                    shadow.shadowColor = color.withAlphaComponent(0.95)
-                    shadow.shadowBlurRadius = 2.5 + 2.5 * g
-                    shadow.shadowOffset = .zero
-                    shadow.set()
-                    color.setFill()
-                    shape(rect).fill()
-                    shape(rect).fill()
-                    NSGraphicsContext.restoreGraphicsState()
-                }
-                color.setFill()
-                shape(rect).fill()
-                let outline = shape(rect)
-                NSColor.white.withAlphaComponent(0.85).setStroke()
-                outline.lineWidth = 0.75
-                outline.stroke()
-                if let number = point.number {
-                    number.draw(at: NSPoint(x: rect.midX - number.size().width / 2, y: rect.midY - font.capHeight / 2 + font.descender))
-                }
-                if mark.needsPermission { drawPermissionBadge(rect) }
-                else if mark.needsInput { drawInputBadge(rect) }
-            }
+            drawPoint(point.mark, point.number, in: NSRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height), beat: index)
             NSGraphicsContext.restoreGraphicsState()
         }
+
+        row.points.indices.filter { balls[$0]?.behind == true }.forEach(drawSession)
+        if let trick {
+            drawFrame(trick.sheet.source(trick.frame), of: trick.sheet.sheet, in: petRect)
+        } else {
+            drawNukey(instance, image: sheet, thumbnail: thumb, rowFrames: rowFrames, in: petRect)
+        }
+
+        // The sessions, in a dedicated row ALONG THE BOTTOM (below the pet, on dark
+        // backing discs so they stand out against the pet's own colour).
+        NSGraphicsContext.saveGraphicsState()
+        let place = NSAffineTransform()
+        place.translateX(by: tileRect.midX, yBy: tileRect.minY + 9.5)
+        place.scale(by: row.scale)
+        place.concat()
+        for point in row.points {
+            NSColor.black.withAlphaComponent(point.mark.busy ? 0.42 : 0.3).setFill()
+            Self.pill(point.rect.insetBy(dx: -Self.disc, dy: -Self.disc)).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        row.points.indices.filter { balls[$0] == nil }.forEach(drawSession)
+        row.points.indices.filter { balls[$0]?.behind == false }.forEach(drawSession)
 
         // Status badge, top-right (kept clear of the bottom dots row). ONLY the error
         // ("!") state badges the pet — "needs your input" is shown by the pet WAVING
