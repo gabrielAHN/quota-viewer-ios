@@ -624,7 +624,7 @@ struct PetTricks {
     init?(of pet: PetInfo) {
         struct File: Decodable { let frame: [CGFloat]; let tricks: [Trick] }
         var folder = pet.spritesheetURL.deletingLastPathComponent()
-        // A plain copy of one of the app's own pets, from before it had tricks, does the app's.
+        // A plain copy of one of the app's own pets, without its tricks, does the app's.
         if let own = PetCatalog.bundledDir?.appendingPathComponent(pet.id),
            !FileManager.default.fileExists(atPath: folder.appendingPathComponent("tricks.json").path),
            FileManager.default.contentsEqual(atPath: pet.spritesheetURL.path, andPath: own.appendingPathComponent(pet.spritesheetURL.lastPathComponent).path) {
@@ -1298,8 +1298,11 @@ final class ActivityPetsView: NSView {
         let failed = instance.failed
         let recovered = instance.status == "recovered"
         // Pet sits in the upper part; the bottom ~14pt is a dedicated dots row.
-        let petRect = NSRect(x: tileRect.minX + 2, y: tileRect.minY + 16, width: 52, height: 56.3)
-        let halo = NSBezierPath(ovalIn: NSRect(x: petRect.minX + 4, y: petRect.minY + 5, width: petRect.width - 8, height: petRect.height - 10))
+        // One with tricks is pixel art, 48 x 52 squares a frame: a whole point for each, or some come out wider than others.
+        let squares = tile.pet.flatMap { tricks[$0.id] } != nil
+        let petRect = squares ? NSRect(x: tileRect.minX + 4, y: tileRect.minY + 16, width: 48, height: 52)
+            : NSRect(x: tileRect.minX + 2, y: tileRect.minY + 16, width: 52, height: 56.3)
+        let halo = NSBezierPath(ovalIn: NSRect(x: tileRect.minX + 6, y: tileRect.minY + 21, width: 44, height: 46.3))
         // Hermes blue is the primary halo accent; status recolours it.
         // "waiting" (needs-your-input) deliberately keeps the NORMAL halo — the pet
         // signals input only by WAVING (drawNukey row 3), never with a pet badge/tint;

@@ -87,8 +87,8 @@ extension ActivityPetsView {
                 NSGraphicsContext.restoreGraphicsState()
                 let ball = trick.point(at: tick)
                 if marks.count == 1, ball.away == 1, !ball.behind {
-                    // The pet takes 52 x 56.3 points, 2 from the left of its tile and 1.7 from the top.
-                    let x = CGFloat(margin) + 2 + ball.x * 52 / sheet.frame.width, y = CGFloat(margin) + 1.7 + ball.y * 56.3 / sheet.frame.height
+                    // The pet takes 48 x 52 points, 4 from the left of its tile and 6 from the top.
+                    let x = CGFloat(margin) + 4 + ball.x * 48 / sheet.frame.width, y = CGFloat(margin) + 6 + ball.y * 52 / sheet.frame.height
                     let shown = rgb(bitmap.colorAt(x: Int(x * CGFloat(scale)), y: Int(y * CGFloat(scale)))), its = rgb(NSColor(activityHex: marks[0].hex))
                     if shown.isEmpty || zip(shown, its).contains(where: { abs($0 - $1) > 0.05 }) { return true }
                 }
@@ -99,6 +99,48 @@ extension ActivityPetsView {
                 }
             }
         }.map { $1.name }
+    }
+
+    // What is on a sheet that isn't whole squares of so many pixels, and the frames that show less than 10 of them in his shirt's yellow.
+    static func flaws(_ sheet: NSImage, frame: NSSize, square: Int) -> [String] {
+        let art = NSBitmapImageRep(cgImage: sheet.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+        let wide = Int(frame.width), high = Int(frame.height), across = art.pixelsWide / wide, data = art.bitmapData!
+        func pixel(_ x: Int, _ y: Int) -> [UInt8] { (0..<4).map { data[y * art.bytesPerRow + x * 4 + $0] } }
+        return (0..<across * (art.pixelsHigh / high)).flatMap { index -> [String] in
+            var drawn = 0, yellow = 0, uneven = false
+            for y in stride(from: index / across * high, to: (index / across + 1) * high, by: square) {
+                for x in stride(from: index % across * wide, to: (index % across + 1) * wide, by: square) {
+                    let first = pixel(x, y)
+                    uneven = uneven || (0..<square * square).contains { pixel(x + $0 % square, y + $0 / square) != first }
+                    drawn += first[3] > 0 ? 1 : 0
+                    yellow += first == [238, 186, 57, 255] ? 1 : 0
+                }
+            }
+            return drawn == 0 ? [] : (uneven ? ["\(index) is uneven"] : []) + (yellow < 10 ? ["\(index) has no shirt"] : [])
+        }
+    }
+
+    // The frames of his own in which a square of his isn't a whole point on a Retina screen, at one of his three sizes.
+    func uneven(_ tile: PetTile) -> [String] {
+        tiles = [tile]
+        let own = tricks["kotaro"]!.tricks.enumerated().filter { $1.ball == nil }
+        let ticks = own.flatMap { index, trick in trick.frames.indices.map { (trick.name, Play(tick: $0, trick: index)) } } + [("usual", Play())]
+        return Self.petSizes.flatMap { size, value -> [String] in
+            let scale = Int(2 * value), wide = Int(Self.tileWidth) * scale, high = Int(Self.tileHeight) * scale
+            return ticks.filter { _, play in
+                plays[player(tile)] = play
+                let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high, bitsPerSample: 8, samplesPerPixel: 4,
+                                              hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: wide * 4, bitsPerPixel: 32)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                NSGraphicsContext.current!.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                drawPet(tile, rect: NSRect(x: 0, y: 0, width: Self.tileWidth, height: Self.tileHeight))
+                NSGraphicsContext.restoreGraphicsState()
+                let data = UnsafeRawPointer(bitmap.bitmapData!).assumingMemoryBound(to: UInt32.self)
+                func his(_ pixel: UInt32) -> UInt32 { pixel >> 24 == 255 ? pixel : 0 }      // all but the faint halo behind him
+                return (0..<wide * high).contains { his(data[$0]) != his(data[$0 / wide / scale * scale * wide + $0 % wide / scale * scale]) }
+            }.map { "\($0.0) \($0.1.tick ?? 0) at \(size)" }
+        }
     }
 }
 
@@ -123,7 +165,13 @@ extension AppDelegate {
             return ["live": view.doing != nil]
         }
         var shown: [String: Any] = ["seen": ActivityPetsView(frame: .zero).watch(tile, 5000)]
-        guard tile.instance.status == "working" else { return shown }
+        guard tile.instance.status == "working" else {
+            guard UserDefaults.standard.bool(forKey: "squares"), let pet = tile.pet, let tricks = PetTricks(of: pet) else { return shown }
+            shown["usual"] = ActivityPetsView.flaws(ActivityPetsView.decodedSprite(at: pet.spritesheetURL)!, frame: NSSize(width: 192, height: 208), square: 4)
+            shown["tricks"] = ActivityPetsView.flaws(tricks.sheet, frame: tricks.frame, square: 2)
+            shown["uneven"] = ActivityPetsView(frame: .zero).uneven(tile)
+            return shown
+        }
         func shows(_ instance: ProviderActivityInstance, _ sessions: [SessionMark]) -> (ActivityPetsView) -> Void {
             { $0.tiles = [PetTile(instance: instance, pet: tile.pet, sessions: sessions, sourceKey: tile.sourceKey)] }
         }
@@ -377,18 +425,23 @@ class RunningSessionsTests(unittest.TestCase):
                 shown = self.tricks(sessions)
                 self.assertEqual((shown["untidy"], shown["together"]), ([], together))
 
+    def test_kotaro_is_pixel_art_in_his_shirt(self):
+        shown = self.tricks([], squares="YES")
+        self.assertEqual((shown["usual"], shown["tricks"]), ([], []))      # 48 x 52 squares a frame, each one colour
+        self.assertEqual(shown["uneven"], [])                              # and all of one size on the screen
+
     def test_tricks_that_do_not_fit_their_sheet_are_left_out(self):
         mine = self.home / ".hermes/pets/kotaro"
         shutil.copytree(ROOT / "pets/kotaro", mine)
         good = {"name": "good", "frames": [0, 1]}
         bad = [{"name": "no frames", "frames": []}, {"name": "past the end", "frames": [0, 100000]}, {"name": "before it", "frames": [-1]},
-               {"name": "no point", "frames": [0, 1], "ball": [[48, 116]]}, {"name": "half a point", "frames": [0], "ball": [[48]]}]
+               {"name": "no point", "frames": [0, 1], "ball": [[48, 117]]}, {"name": "half a point", "frames": [0], "ball": [[48]]}]
         for tricks, seen in (({"frame": [96, 104], "tricks": [*bad, good]}, {"good"}), ({"frame": [0, 0], "tricks": [good]}, set()), ("nonsense", set())):
             with self.subTest(tricks):
                 (mine / "tricks.json").write_text(json.dumps(tricks))
                 self.assertEqual(set(self.tricks([])["seen"]), seen)
         # Trains so long that the app can't count to their end.
-        endless = [{"name": "endless", "frames": [0, 1], "ball": [[48, 116], [48, 90]], "train": train} for train in (2 ** 63 - 1, -2 ** 63)]
+        endless = [{"name": "endless", "frames": [0, 1], "ball": [[48, 117], [48, 90]], "train": train} for train in (2 ** 63 - 1, -2 ** 63)]
         (mine / "tricks.json").write_text(json.dumps({"frame": [96, 104], "tricks": [good, *endless]}))
         self.assertEqual(set(self.tricks([session("openrouter"), session("claude-work"), session("openai-codex")])["seen"]), {"good"})
 
