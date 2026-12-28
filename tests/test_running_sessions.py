@@ -103,10 +103,13 @@ extension ActivityPetsView {
 
     // What is on a sheet that isn't whole squares of so many pixels, and the frames that show less than 10 of them in his shirt's yellow.
     static func flaws(_ sheet: NSImage, frame: NSSize, square: Int) -> [String] {
-        let art = NSBitmapImageRep(cgImage: sheet.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
-        let wide = Int(frame.width), high = Int(frame.height), across = art.pixelsWide / wide, data = art.bitmapData!
-        func pixel(_ x: Int, _ y: Int) -> [UInt8] { (0..<4).map { data[y * art.bytesPerRow + x * 4 + $0] } }
-        return (0..<across * (art.pixelsHigh / high)).flatMap { index -> [String] in
+        let image = sheet.cgImage(forProposedRect: nil, context: nil, hints: nil)!, row = image.width * 4
+        let art = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: row,
+                            space: image.colorSpace!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!     // RGBA, however macOS decoded it
+        art.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let data = art.data!.assumingMemoryBound(to: UInt8.self), wide = Int(frame.width), high = Int(frame.height), across = image.width / wide
+        func pixel(_ x: Int, _ y: Int) -> [UInt8] { (0..<4).map { data[y * row + x * 4 + $0] } }
+        return (0..<across * (image.height / high)).flatMap { index -> [String] in
             var drawn = 0, yellow = 0, uneven = false
             for y in stride(from: index / across * high, to: (index / across + 1) * high, by: square) {
                 for x in stride(from: index % across * wide, to: (index % across + 1) * wide, by: square) {
